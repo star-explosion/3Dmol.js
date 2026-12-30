@@ -4,7 +4,7 @@ Run with Python's standard library; neither an installed py3Dmol distribution
 nor IPython is required. Browser behavior is covered by browser.cjs.
 """
 from html.parser import HTMLParser
-from copy import deepcopy
+from copy import copy, deepcopy
 import importlib.util
 import json
 from pathlib import Path
@@ -127,6 +127,34 @@ class PythonMouseControlOptions(unittest.TestCase):
         circular["drag"] = circular
         with self.assertRaises(ValueError):
             py3Dmol.view(mouseControls=circular)
+
+
+class PythonCommandQueue(unittest.TestCase):
+    def test_export_clears_only_pending_commands(self):
+        view = py3Dmol.view()
+        view.zoomTo()
+        view.getModel(0).hide()
+        pending = view.updatejs
+        self.assertLess(pending.index('.zoomTo('), pending.index('.getModel(0).hide('))
+        html = view.write_html()
+        self.assertIn(pending.replace('UNIQUEID', view.uniqueid), html)
+        self.assertEqual(view.updatejs, '')
+
+        view.getModel(0).show()
+        self.assertNotIn('.hide(', view.updatejs)
+        self.assertIn('.show(', view.updatejs)
+        self.assertTrue(view.startjs.endswith(pending + view.updatejs))
+
+    def test_commands_on_a_copy_stay_separate(self):
+        view = py3Dmol.view().zoomTo()
+        other = copy(view)
+        other.getModel().hide()
+        self.assertNotIn('.hide(', view.startjs)
+        self.assertNotIn('.hide(', view.updatejs)
+        self.assertIn('.hide(', other.updatejs)
+        other.write_html()
+        self.assertIn('.zoomTo(', view.updatejs)
+        self.assertEqual(other.updatejs, '')
 
 
 class PythonUIOptions(unittest.TestCase):
