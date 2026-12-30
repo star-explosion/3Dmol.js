@@ -1,0 +1,97 @@
+name: Verify installed py3Dmol scripts and saved views
+on:
+  push:
+    branches: ['verify/py3dmol-state-a481c5c']
+permissions:
+  contents: read
+jobs:
+  state:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: a481c5c598001aeafd17975e8b04e82980a52419
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /py3Dmol/
+            /tests/test_structs/1gzx.pdb
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Install each Python package separately
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = a481c5c598001aeafd17975e8b04e82980a52419
+          test "$(git rev-parse HEAD^)" = 6f31091f35974f87d7e4416bea5c1a53deb3c78b
+          git diff --check HEAD^ HEAD
+          mkdir oldsrc
+          git archive HEAD^ py3Dmol | tar -x -C oldsrc
+          python -m pip install -q ipython
+          python -m pip install -q --no-deps --target prior ./oldsrc/py3Dmol
+          python -m pip install -q --no-deps --target proposed ./py3Dmol
+          cmp prior/py3Dmol/__init__.py oldsrc/py3Dmol/py3Dmol/__init__.py
+          cmp proposed/py3Dmol/__init__.py py3Dmol/py3Dmol/__init__.py
+      - name: Capture IPython updates and exchange views between installations
+        run: |
+          set -euo pipefail
+          cat > check.py <<'PY'
+          import sys, pickle, copy, json, platform
+          from pathlib import Path
+          from types import SimpleNamespace
+          import py3Dmol as pm
+          from IPython.core.interactiveshell import InteractiveShell
+          from IPython.utils.capture import capture_output
+          import IPython
+          mode, tag, *sources=sys.argv[1:]
+          assert Path(pm.__file__).samefile(Path(tag)/'py3Dmol/__init__.py')
+          print('ENV',tag,platform.python_version(),pm.__version__,IPython.__version__,pm.__file__)
+          shell=InteractiveShell.instance()
+          pm.time=SimpleNamespace(time=lambda:1760000000.25)
+          pdb=Path('tests/test_structs/1gzx.pdb').read_text()
+          def emit(view):
+              with capture_output() as cap:
+                  view.update()
+                  view.getModel(0,viewer=(0,0)).setStyle({'chain':'A'},{'stick':{}})
+                  view.update()
+                  view.show()
+                  view.update()
+              scripts=[o.data['text/html']for o in cap.outputs]
+              assert len(scripts)==4
+              assert scripts[0].count('.addLabel(')==1 and scripts[1].count('.setStyle(')==1
+              assert '.addLabel('not in scripts[1] and '.addLabel('in scripts[2] and '.addLabel('not in scripts[3]
+              return [*scripts,view.write_html()]
+          configs=[{},dict(viewergrid=(1,1))]
+          if mode=='make':
+              for i,opts in enumerate(configs):
+                  v=pm.view(data=pdb,format='pdb',**opts)
+                  v.write_html()
+                  v.addLabel('alpha',{'position':{'x':1,'y':1,'z':1}})
+                  with open(f'{tag}-{i}.pkl','wb')as f:pickle.dump(v,f)
+                  Path(f'{tag}-{i}.json').write_text(json.dumps(emit(v)))
+              print('SAVED',tag,len(configs))
+          else:
+              for src in sources:
+                  for i,opts in enumerate(configs):
+                      with open(f'{src}-{i}.pkl','rb')as f:v=pickle.load(f)
+                      state=set(vars(v))
+                      print('STATE',src,tag,i,sorted(state))
+                      if not isinstance(v.startjs,str) or not isinstance(v.updatejs,str):
+                          print('INCOMPATIBLE',src,tag,i,'missing script attributes')
+                          continue
+                      assert emit(v)==json.loads(Path(f'{src}-{i}.json').read_text())
+                      print('MATCH',src,tag,i)
+          PY
+          for tag in prior proposed; do
+            PYTHONPATH=$tag python -B check.py make "$tag"
+          done
+          cmp prior-0.json proposed-0.json
+          cmp prior-1.json proposed-1.json
+          for tag in prior proposed; do
+            PYTHONPATH=$tag python -B check.py read "$tag" prior proposed | tee "$tag-result.txt"
+          done
+          test "$(grep -c '^MATCH ' prior-result.txt)" = 4
+          test "$(grep -c '^MATCH ' proposed-result.txt)" = 4
