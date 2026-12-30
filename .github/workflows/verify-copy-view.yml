@@ -1,0 +1,145 @@
+name: Check py3Dmol copy and export costs for retained views
+on:
+  push:
+    branches: ['verify/copy-view-8502d3a']
+permissions:
+  contents: read
+jobs:
+  python:
+    if: github.repository == 'star-explosion/3Dmol.js'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, python: '3.12'}
+          - {os: ubuntu-24.04, python: '3.14'}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 8502d3a97c05f64d628a465b7eb8433976c9bda4
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /py3Dmol/py3Dmol/
+            /tests/examples/
+            /tests/test_structs/1YCR.pdb
+            /tests/test_structs/1gzx.pdb
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Test both revisions with the same regression tests
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 8502d3a97c05f64d628a465b7eb8433976c9bda4
+          test "$(git rev-parse HEAD^)" = 6f31091f35974f87d7e4416bea5c1a53deb3c78b
+          git diff --stat HEAD^ HEAD
+          git diff --check HEAD^ HEAD
+          git diff --exit-code HEAD^ HEAD -- tests/test_structs
+          python -V
+          lscpu | grep -E 'Architecture|Model name'
+          mkdir -p original/py3Dmol/py3Dmol original/tests
+          git show HEAD^:py3Dmol/py3Dmol/__init__.py > original/py3Dmol/py3Dmol/__init__.py
+          cp -r tests/examples original/tests/
+          (cd original && python -B -m unittest discover -v -s tests/examples -p 'test_python_*.py')
+          python -B -m unittest discover -v -s tests/examples -p 'test_python_*.py'
+      - name: Check independent views and time copying, styling and HTML export
+        run: |
+          set -euo pipefail
+          python -Bu - <<'PY'
+          import gc, io, importlib.util, json, pickle, platform, statistics, sys, time, tracemalloc
+          from copy import copy, deepcopy
+          from pathlib import Path
+          from types import SimpleNamespace
+          from unittest.mock import patch
+          def load(name, root):
+              spec=importlib.util.spec_from_file_location(name,root+'py3Dmol/py3Dmol/__init__.py')
+              m=importlib.util.module_from_spec(spec)
+              sys.modules[name]=m
+              with patch('importlib.metadata.version',return_value='3.0.0'),patch.dict(sys.modules,{'IPython':None}):
+                  spec.loader.exec_module(m)
+              m.time=SimpleNamespace(time=lambda:1760000000.25)
+              m._has_IPython=True
+              m.sent=[]
+              def send(payload,metadata):
+                  assert payload['text/html']==payload['application/3dmoljs_load.v0'] and metadata=={}
+                  m.sent.append(payload['text/html'])
+              m.IPython=SimpleNamespace(display=SimpleNamespace(publish_display_data=send))
+              return m
+          old=load('prior','original/')
+          new=load('proposed','')
+          print('ENV',platform.python_version(),platform.machine(),old.__file__,new.__file__)
+          def make(m,init):
+              if init=='data':
+                  v=m.view(data=pdb,format='pdb')
+              else:
+                  v=m.view()
+                  v.addModel(pdb,'pdb')
+              for chain,resi,b in records:
+                  v.setStyle({'chain':chain,'resi':resi},{'cartoon':{'color':'red' if b>30 else 'blue'}})
+              v.zoomTo()
+              if init=='exported':v.write_html()
+              return v
+          def run(v,clone,n,stage):
+              children=[clone(v) for _ in range(n)]
+              if stage!='copy':
+                  for i,c in enumerate(children):
+                      c.setStyle({'chain':'A'},{'cartoon':{'color':f'#{i*756817:06x}'}})
+                  if stage=='export':
+                      return [c.write_html() for c in children]
+              return children
+          def checked(m,init,clone,n,stage):
+              source=make(m,init)
+              saved=source.startjs,source.updatejs
+              out=run(source,clone,n,stage)
+              if stage!='export':
+                  assert all(c is not source for c in out)
+                  assert len(set(map(id,out)))==n
+                  scripts=[(c.startjs,c.updatejs)for c in out]
+                  if stage=='copy':assert all(p==saved for p in scripts)
+                  out=[c.write_html() for c in out]
+              else:scripts=[]
+              assert saved==(source.startjs,source.updatejs)
+              assert len(set(out))==(1 if stage=='copy' else n)
+              return scripts,out
+          def measure(m,init,clone,n,stage,mem):
+              source=make(m,init)
+              gc.collect()
+              if mem:tracemalloc.start()
+              t=time.perf_counter_ns()
+              out=run(source,clone,n,stage)
+              dt=(time.perf_counter_ns()-t)/1e6
+              if mem:
+                  used,peak=tracemalloc.get_traced_memory()
+                  tracemalloc.stop()
+                  return used/1024,peak/1024
+              assert len(out)==n
+              return dt
+          print('ENV',platform.python_version(),platform.machine())
+          for stem,total in [('1YCR',98),('1gzx',574)]:
+              pdb=Path('tests/test_structs/'+stem+'.pdb').read_text()
+              records=[(s[21],int(s[22:26]),float(s[60:66])) for s in pdb.splitlines() if s.startswith('ATOM  ') and s[12:16].strip()=='CA' and s[16] in ' A']
+              assert len(records)==total and len(set(r[:2]for r in records))==total
+              print('PDB',stem,len(pdb),total)
+              for init in ('add','exported','data'):
+                  for clone in (copy,deepcopy):
+                      for stage in ('copy','style','export'):
+                          for n in (1,20):
+                              args=init,clone,n,stage
+                              assert checked(old,*args)==checked(new,*args)
+                              if init!='add' and (clone is deepcopy or n!=20 or stage=='style'):continue
+                              if stem=='1YCR' and (n==1 or init!='add'):continue
+                              mods=(old,new)
+                              pairs=[[],[]]
+                              for i in range(-2,12):
+                                  for j in ((1,0) if i%2 else (0,1)):
+                                      dt=measure(mods[j],*args,False)
+                                      if i>=0:pairs[j].append(dt)
+                              mem=[list(map(lambda z:round(statistics.median(z),2),zip(*(measure(m,*args,True)for k in range(3)))))for m in mods]
+                              print('MEASURE',stem,init,clone.__name__,n,stage,'ms',*(round(statistics.median(a),5)for a in pairs),'wins',sum(a>b for a,b in zip(*pairs)),'live_peak_KiB',mem)
+              print('CHECK',stem,'36 pairs matched scripts and HTML and retained independent copies')
+          PY
+          git diff --exit-code HEAD -- py3Dmol tests
