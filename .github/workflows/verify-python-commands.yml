@@ -1,0 +1,209 @@
+name: Check py3Dmol command batching and Python exports
+on:
+  push:
+    branches: ['verify/python-command-queue-6f31091']
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: a481c5c598001aeafd17975e8b04e82980a52419
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+      - name: Build the project bundles and test the Python examples
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = a481c5c598001aeafd17975e8b04e82980a52419
+          test "$(git rev-parse HEAD^)" = 6f31091f35974f87d7e4416bea5c1a53deb3c78b
+          git diff --check HEAD^ HEAD
+          node --version
+          npm --version
+          npm ci --no-audit --no-fund
+          npm run test:python
+          npm run test:examples:browser
+          git diff --exit-code HEAD -- py3Dmol/py3Dmol/__init__.py tests/examples/test_python_ui.py
+  python:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, python: '3.12'}
+          - {os: ubuntu-24.04-arm, python: '3.12'}
+          - {os: ubuntu-24.04, python: '3.14'}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: a481c5c598001aeafd17975e8b04e82980a52419
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /py3Dmol/py3Dmol/
+            /tests/examples/
+            /tests/test_structs/1YCR.pdb
+            /tests/test_structs/1gzx.pdb
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Test both revisions with the same regression tests
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = a481c5c598001aeafd17975e8b04e82980a52419
+          test "$(git rev-parse HEAD^)" = 6f31091f35974f87d7e4416bea5c1a53deb3c78b
+          git diff --stat HEAD^ HEAD
+          git diff --check HEAD^ HEAD
+          git diff --exit-code HEAD^ HEAD -- tests/test_structs
+          python -V
+          lscpu | grep -E 'Architecture|Model name'
+          mkdir -p original/py3Dmol/py3Dmol original/tests
+          git show HEAD^:py3Dmol/py3Dmol/__init__.py > original/py3Dmol/py3Dmol/__init__.py
+          cp -r tests/examples original/tests/
+          (cd original && python -B -m unittest discover -v -s tests/examples -p 'test_python_*.py')
+          python -B -m unittest discover -v -s tests/examples -p 'test_python_*.py'
+      - name: Compare exact scripts and time the complete Python operation
+        run: |
+          set -euo pipefail
+          python -Bu - <<'PY'
+          import gc, io, importlib.util, json, pickle, platform, statistics, sys, time, tracemalloc
+          from copy import copy, deepcopy
+          from pathlib import Path
+          from types import SimpleNamespace
+          from unittest.mock import patch
+          def load(name, root):
+              spec=importlib.util.spec_from_file_location(name,root+'py3Dmol/py3Dmol/__init__.py')
+              m=importlib.util.module_from_spec(spec)
+              sys.modules[name]=m
+              with patch('importlib.metadata.version',return_value='3.0.0'),patch.dict(sys.modules,{'IPython':None}):
+                  spec.loader.exec_module(m)
+              m.time=SimpleNamespace(time=lambda:1760000000.25)
+              m._has_IPython=True
+              m.sent=[]
+              def send(payload,metadata):
+                  assert payload['text/html']==payload['application/3dmoljs_load.v0'] and metadata=={}
+                  m.sent.append(payload['text/html'])
+              m.IPython=SimpleNamespace(display=SimpleNamespace(publish_display_data=send))
+              return m
+          old=load('prior','original/')
+          new=load('proposed','')
+          print('ENV',platform.python_version(),platform.machine(),old.__file__,new.__file__)
+          text='4\nlabel\nC 0 0 0\nC 1 0 0\nH 0 1 0\nO 0 0 1\n'
+          def walk(m, options, action):
+              m.sent.clear()
+              v=m.view(**options)
+              parts=[]
+              def observe(w):
+                  assert type(w.startjs) is type(w.updatejs) is str
+                  parts.append((w.startjs,w.endjs,w.updatejs,w.uniqueid,tuple(m.sent)))
+              observe(v)
+              grid=options.get('viewergrid')
+              kw={'viewer':(0,grid[1]-1)} if grid else {}
+              assert v.addModel(text,'xyz') is v
+              model=v.getModel(0,**kw)
+              assert model.setStyle({},dict(stick={})) is v
+              v.addLabel('α-糖 "a", 🧪'+chr(92),{'position':dict(x=1,y=0,z=2)},**kw)
+              observe(v)
+              if action=='show': v.show()
+              if action=='insert':v.insert('target')
+              if action=='auto':v.update()
+              if action=='repr':v._repr_html_()
+              if action=='write':parts.append(v.write_html())
+              if action=='manual':
+                  v.startjs+='/*α*/'
+                  v.updatejs='/*once*/'
+              observe(v)
+              for i in range(4):
+                  v.zoomTo({'resi':i},**kw)
+                  model.setStyle({'index':i},{'sphere':{}})
+                  if i%2==0:v.update()
+                  observe(v)
+              v.update()
+              v.update()
+              observe(v)
+              parts.append(v.print_to_console_getView(**kw))
+              observe(v)
+              prev=v.startjs,v.updatejs
+              for fork in (copy(v),deepcopy(v),pickle.loads(pickle.dumps(v))):
+                  fork.rotate(4,'x')
+                  fork.getModel(**kw).hide()
+                  observe(fork)
+                  parts.append(fork.write_html())
+                  assert prev==(v.startjs,v.updatejs)
+              v.zoomTo().setBackgroundColor('red')
+              f=io.StringIO()
+              v.write_html(f,fullpage=True)
+              observe(v)
+              parts.extend([f.getvalue(),v.write_html(),v.write_html()])
+              if grid:
+                  for k in [(-1,0),(0,grid[1]),(0,)]:
+                      try:v.zoomTo(viewer=k)
+                      except ValueError as e:parts.append(e.args)
+                      else:raise AssertionError('expected a grid error')
+              return parts
+          count=0
+          for opts in [{},{'query':'pdb:1ubq'},dict(data=text,format='xyz',edit=True),dict(trajectory=True,learning=True),dict(viewergrid=(2,3)),dict(viewergrid=(1,1),query='pdb:1ubq',edit=True),dict(viewergrid=(1,2),data=[[text,text]],format='xyz')]:
+              for action in ('none','manual','show','insert','auto','repr','write'):
+                  assert walk(old,opts,action)==walk(new,opts,action),(opts,action)
+                  count+=1
+          print('MATCH histories',count)
+          def run(m, mode, n):
+              m.sent.clear()
+              if mode=='data':
+                  view=m.view(data=pdb,format='pdb')
+              else:
+                  view=m.view()
+                  view.addModel(pdb,'pdb')
+              if mode=='updates':view.show()
+              target=view.getModel(0) if mode=='model' else view
+              for i in range(n):
+                  chain,resi,b=records[i]
+                  target.setStyle({'chain':chain,'resi':resi},{'cartoon':{'color':'red' if b>30 else 'blue'}})
+                  if mode=='updates' and i%32==31:view.update()
+              if mode=='updates':view.update()
+              return view.write_html(),tuple(m.sent)
+          for stem,total in [('1YCR',98),('1gzx',574)]:
+              pdb=Path('tests/test_structs/'+stem+'.pdb').read_text()
+              records=[(s[21],int(s[22:26]),float(s[60:66])) for s in pdb.splitlines() if s.startswith('ATOM  ') and s[12:16].strip()=='CA' and s[16] in ' A']
+              assert len(records)==total and len(set(r[:2]for r in records))==total
+              cases=[('data',0),('add',1),('data',total),('model',total),('updates',total)]
+              if total>100:cases.extend([('data',i)for i in (16,64,256)])
+              for mode,n in cases:
+                  times=[[],[]]
+                  expected=run(old,mode,n)
+                  assert expected==run(new,mode,n)
+                  assert expected[0].count('.setStyle(')==n
+                  for i in range(12):
+                      for k in (i%2,1-i%2):
+                          gc.collect()
+                          start=time.perf_counter_ns()
+                          out=run([old,new][k],mode,n)
+                          ms=(time.perf_counter_ns()-start)/1e6
+                          assert out==expected
+                          times[k].append(ms)
+                          del out
+                  peaks=[]
+                  for m in (old,new):
+                      gc.collect()
+                      tracemalloc.start()
+                      out=run(m,mode,n)
+                      peaks.append(tracemalloc.get_traced_memory()[1])
+                      tracemalloc.stop()
+                      assert out==expected
+                      del out
+                  a,b=times
+                  med=statistics.median
+                  print('TIMES',stem,mode,n,json.dumps(times))
+                  print('RESULT',stem,mode,n,'bytes',len(expected[0].encode()),'ms',round(med(a),4),round(med(b),4),'ratio',round(med(a)/med(b),3),'save',round(med([100*(1-y/x) for x,y in zip(a,b)]),2),'wins',sum(x>y for x,y in zip(a,b)),'peak',peaks)
+          print('VERIFIED byte-identical HTML and mock IPython output in all benchmark rounds')
+          PY
+          git diff --exit-code HEAD -- py3Dmol/py3Dmol/__init__.py tests/examples/test_python_ui.py tests/test_structs
