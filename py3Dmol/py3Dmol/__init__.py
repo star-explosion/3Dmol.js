@@ -268,6 +268,39 @@ viewer_ready_UNIQUEID.catch(function(error) {
             self.endjs = "viewer_UNIQUEID.render();\n" + self.endjs;
             
 
+    # Keep the script attributes readable and assignable as strings, but avoid
+    # copying the molecular data every time a command is queued.
+    @property
+    def startjs(self):
+        return ''.join(self._startjs)
+
+    @startjs.setter
+    def startjs(self, value):
+        self._startjs = [value]
+
+    @property
+    def updatejs(self):
+        return ''.join(self._updatejs)
+
+    @updatejs.setter
+    def updatejs(self, value):
+        self._updatejs = [value]
+
+    def _queue(self, cmd):
+        self._startjs.append(cmd)
+        self._updatejs.append(cmd)
+
+    # Copies and saved views should contain plain script strings, not shared buffers.
+    def __getstate__(self):
+        state = vars(self).copy()
+        state['startjs'] = ''.join(state.pop('_startjs'))
+        state['updatejs'] = ''.join(state.pop('_updatejs'))
+        return state
+
+    def __setstate__(self, state):
+        for name, value in state.items():
+            setattr(self, name, value)
+
     @using_ipython
     def show(self):
         '''Instantiate a new viewer window. Calling this will orphan any previously instantiated viewer windows.'''
@@ -286,7 +319,7 @@ viewer_ready_UNIQUEID.catch(function(error) {
     def _make_html(self):
         self.uniqueid = str(time.time()).replace('.','')
         self.updatejs = ''
-        html = (self.startjs+self.endjs).replace('UNIQUEID',self.uniqueid)
+        html = ''.join([*self._startjs, self.endjs]).replace('UNIQUEID',self.uniqueid)
         return html
 
     @using_ipython
@@ -387,8 +420,7 @@ viewer_ready_UNIQUEID.catch(function(error) {
           cmd = cmd.rstrip(',')
           cmd += ');\n';
 
-          self.viewer.startjs += cmd
-          self.viewer.updatejs += cmd
+          self.viewer._queue(cmd)
           return self.viewer
         return makejs #return from getattr
 
@@ -457,8 +489,7 @@ viewer_ready_UNIQUEID.catch(function(error) {
             else:
                 cmd = make_viewer_cmd('viewer_UNIQUEID',name,*args,**kwargs)
 
-            self.startjs += cmd
-            self.updatejs += cmd
+            self._queue(cmd)
             if print_result:
                 self.update()
                 return "Inspect the JavaScript console for your requested result."
