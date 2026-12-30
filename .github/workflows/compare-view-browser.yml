@@ -1,0 +1,193 @@
+name: Compare py3Dmol renders and reproduce the pre-existing live grid error
+on:
+  push:
+    branches: ['verify/py3dmol-grid-browser-c40cdad']
+permissions:
+  contents: read
+jobs:
+  suite:
+    if: github.repository == 'star-explosion/3Dmol.js'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 38
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c40cdad31c7eb4a10125e9317abb3ab3ffd1d53a
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+      - name: Verify commits and build development and production bundles
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = c40cdad31c7eb4a10125e9317abb3ab3ffd1d53a
+          test "$(git rev-parse HEAD^)" = 6f31091f35974f87d7e4416bea5c1a53deb3c78b
+          git diff --check HEAD^ HEAD
+          node --version
+          npm --version
+          npm ci --no-audit --no-fund
+      - name: Run Python and browser example tests
+        run: |
+          set -euo pipefail
+          export PUPPETEER_EXECUTABLE_PATH="$(command -v google-chrome)"
+          "$PUPPETEER_EXECUTABLE_PATH" --version
+          python3 --version
+          npm run test:python
+          npm run test:examples:browser
+          git diff --exit-code HEAD -- py3Dmol/py3Dmol/__init__.py tests/examples/test_python_ui.py
+      - name: Check initial and recolored exports, single-view updates and the existing grid error
+        run: |
+          set -euo pipefail
+          export PUPPETEER_EXECUTABLE_PATH="$(command -v google-chrome)"
+          "$PUPPETEER_EXECUTABLE_PATH" --version
+          mkdir -p original/py3Dmol/py3Dmol
+          git show HEAD^:py3Dmol/py3Dmol/__init__.py > original/py3Dmol/py3Dmol/__init__.py
+          python3 -Bu - <<'PY'
+          import gc, io, importlib.util, json, pickle, platform, statistics, sys, time, tracemalloc
+          from copy import copy, deepcopy
+          from pathlib import Path
+          from types import SimpleNamespace
+          from unittest.mock import patch
+          def load(name, root):
+              spec=importlib.util.spec_from_file_location(name,root+'py3Dmol/py3Dmol/__init__.py')
+              m=importlib.util.module_from_spec(spec)
+              sys.modules[name]=m
+              with patch('importlib.metadata.version',return_value='3.0.0'),patch.dict(sys.modules,{'IPython':None}):
+                  spec.loader.exec_module(m)
+              m.time=SimpleNamespace(time=lambda:1760000000.25)
+              m._has_IPython=True
+              m.sent=[]
+              def send(payload,metadata):
+                  assert payload['text/html']==payload['application/3dmoljs_load.v0'] and metadata=={}
+                  m.sent.append(payload['text/html'])
+              m.IPython=SimpleNamespace(display=SimpleNamespace(publish_display_data=send))
+              return m
+          old=load('prior','original/')
+          new=load('proposed','')
+          pdbs=[Path('tests/test_structs/'+stem+'.pdb').read_text() for stem in ['1YCR','1gzx']]
+          for case in ['grid','styled']:
+              pair=[]
+              for m in [old,new]:
+                  m.sent.clear()
+                  if case=='grid':
+                      a,b=pdbs
+                      red={'cartoon':{'color':'red'}}
+                      blue={'cartoon':{'color':'blue'}}
+                      v=m.view(width=640,height=480,viewergrid=(2,2),linked=False,
+                               data=[[a,b],[b,a]],format='pdb',style=[[red,blue],[blue,red]])
+                      assert v.updatejs==''
+                      v.setBackgroundColor('white')
+                      html=v.write_html()
+                      v.getModel(viewer=(0,0)).setStyle({},{'cartoon':{'color':0x00ff00}})
+                  else:
+                      b=pdbs[1]
+                      v=m.view(width=640,height=480,data=b,format='pdb')
+                      records=[(s[21],int(s[22:26]),float(s[60:66])) for s in b.splitlines() if s.startswith('ATOM  ') and s[12:16].strip()=='CA' and s[16] in ' A']
+                      assert len(records)==574
+                      for chain,resi,temp in records:
+                          v.setStyle({'chain':chain,'resi':resi},{'cartoon':{'color':'red' if temp>30 else 'blue'}})
+                      html=v.write_html()
+                      v.setStyle({},{'cartoon':{'color':0x00ff00}})
+                  v.update()
+                  assert len(m.sent)==1 and v.updatejs==''
+                  pair.append(dict(html=html,update=m.sent[0],id=v.uniqueid,full=v.write_html()))
+              assert pair[0]==pair[1]
+              print('EXPORT',case,len(html),len(m.sent[0]))
+              Path(case+'.json').write_text(json.dumps(pair))
+          PY
+          node <<'JS'
+          const fs=require('node:fs'), assert=require('node:assert/strict'), puppeteer=require('puppeteer');
+          const core=fs.readFileSync('build/3Dmol.js');
+          async function read(page, scene, grid) {
+            return page.evaluate(async (id,grid) => {
+              await window['viewer_ready_'+id];
+              const view=window['viewer_'+id];
+              const cells=grid?view.getConfig().viewers.flat():[view];
+              const canvas=view.getCanvas(), image=document.createElement('canvas');
+              image.width=canvas.width;
+              image.height=canvas.height;
+              const ctx=image.getContext('2d');
+              ctx.drawImage(canvas,0,0);
+              const colors=[0,0,0],pixels=ctx.getImageData(0,0,image.width,image.height).data;
+              for(let i=0;i<pixels.length;i+=4) {
+                if(pixels[i+3]<200)continue;
+                const r=pixels[i],g=pixels[i+1],b=pixels[i+2];
+                if(r>g+40 && r>b+40)colors[0]++;
+                if(g>r+40 && g>b+40)colors[1]++;
+                if(b>r+40 && b>g+40)colors[2]++;
+              }
+              return {atoms:cells.map(x=>x.selectedAtoms({}).length),colors,
+                      shape:[image.width,image.height],png:image.toDataURL()};
+            },scene.id,grid);
+          }
+          (async()=>{
+            const browser=await puppeteer.launch({headless:true,args:['--no-sandbox','--enable-unsafe-swiftshader']});
+            try {
+              for(const key of ['grid','styled']){
+                const pair=JSON.parse(fs.readFileSync(key+'.json','utf8'));
+                let reference;
+                for(const scene of pair){
+                  const page=await browser.newPage(), errors=[], requests=[];
+                  page.on('pageerror',e=>errors.push(e.message));
+                  await page.setViewport({width:680,height:520,deviceScaleFactor:1});
+                  const uri=JSON.parse(scene.html.match(/loadScriptAsync\(("[^"]+")\)/)[1]);
+                  await page.setRequestInterception(true);
+                  page.on('request',req=>{
+                    requests.push(req.url());
+                    if(req.url()===uri)return req.respond({status:200,contentType:'text/javascript',body:core});
+                    return req.abort();
+                  });
+                  const t=performance.now();
+                  await page.setContent(scene.html);
+                  const a=await read(page,scene,key==='grid');
+                  const ms=performance.now()-t;
+                  const command=scene.update.match(/<script>([\s\S]+)<\/script>/)[1];
+                  await page.addScriptTag({content:command});
+                  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+                  const updated=await read(page,scene,key==='grid');
+                  if(key==='grid'){
+                    console.log('GRID_LIVE',reference?'new':'base',JSON.stringify(errors));
+                    assert.deepEqual(errors,['viewergrid_'+scene.id+' is not defined']);
+                    assert.ok(a.png===updated.png);
+                    errors.length=0;
+                  }else{
+                    assert.deepEqual(errors,[]);
+                    assert.ok(a.png!==updated.png && updated.colors[1]>a.colors[1]+50);
+                    assert.deepEqual(a.atoms,updated.atoms);
+                    console.log('LIVE',reference?'new':'base',JSON.stringify(updated.colors));
+                  }
+                  assert.deepEqual(requests,[uri]);
+                  await page.goto('about:blank');
+                  requests.length=0;
+                  await page.setContent(scene.full);
+                  const b=await read(page,scene,key==='grid');
+                  console.log('SCENE',key,reference?'new':'base',JSON.stringify([a.atoms,a.shape,a.colors,b.colors,Math.round(ms)]));
+                  assert.deepEqual(errors,[]);
+                  assert.deepEqual(requests,[uri]);
+                  assert.ok(a.shape[0]>=640 && a.shape[1]>=480 && 3*a.shape[0]===4*a.shape[1]);
+                  assert.deepEqual(a.shape,b.shape);
+                  assert.deepEqual(a.atoms,b.atoms);
+                  assert.ok(a.atoms.every(n=>n>100));
+                  if(key==='grid') {
+                    assert.equal(a.atoms.length,4);
+                    assert.equal(a.atoms[0],a.atoms[3]);
+                    assert.equal(a.atoms[1],a.atoms[2]);
+                    assert.ok(a.atoms[0]<a.atoms[1]);
+                    assert.ok(a.colors[0]>50 && a.colors[2]>50);
+                  }
+                  assert.ok(a.colors[0]+a.colors[2]>100 && b.colors[1]>a.colors[1]+50);
+                  assert.ok(a.png!==b.png);
+                  if(reference) {
+                    assert.deepEqual(a.atoms,reference[0].atoms);
+                    assert.ok(a.png===reference[0].png && b.png===reference[1].png);
+                    assert.ok(updated.png===reference[2].png);
+                    console.log('PIXEL_MATCH', key, 'initial and recolored full export plus live outcome');
+                  } else reference=[a,b,updated];
+                  await page.close();
+                }
+              }
+            }finally{await browser.close();}
+          })().catch(e=>{console.error(e);process.exitCode=1});
+          JS
