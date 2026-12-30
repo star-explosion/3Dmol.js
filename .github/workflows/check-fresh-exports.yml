@@ -1,0 +1,156 @@
+name: Compare fresh-process HTML export of one and twenty copied viewers
+on:
+  push:
+    branches: ['verify/fresh-view-exports-c40cdad']
+permissions:
+  contents: read
+jobs:
+  copies:
+    if: github.repository == 'star-explosion/3Dmol.js'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, python: '3.12'}
+          - {os: ubuntu-24.04-arm, python: '3.12'}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c40cdad31c7eb4a10125e9317abb3ab3ffd1d53a
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /py3Dmol/py3Dmol/
+            /tests/examples/
+            /tests/test_structs/1YCR.pdb
+            /tests/test_structs/1gzx.pdb
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Test both revisions with the same regression tests
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = c40cdad31c7eb4a10125e9317abb3ab3ffd1d53a
+          test "$(git rev-parse HEAD^)" = 6f31091f35974f87d7e4416bea5c1a53deb3c78b
+          git diff --stat HEAD^ HEAD
+          git diff --check HEAD^ HEAD
+          git diff --exit-code HEAD^ HEAD -- tests/test_structs
+          python -V
+          lscpu | grep -E 'Architecture|Model name'
+          mkdir -p original/py3Dmol/py3Dmol original/tests
+          git show HEAD^:py3Dmol/py3Dmol/__init__.py > original/py3Dmol/py3Dmol/__init__.py
+          cp -r tests/examples original/tests/
+          (cd original && python -B -m unittest discover -v -s tests/examples -p 'test_python_*.py')
+          python -B -m unittest discover -v -s tests/examples -p 'test_python_*.py'
+      - name: Check 240 fresh processes against the corresponding baseline HTML
+        env:
+          PYTHONHASHSEED: '27'
+        run: |
+          set -euo pipefail
+          cat > worker.py <<'PY'
+          import gc, io, importlib.util, json, pickle, platform, statistics, sys, time, tracemalloc
+          from copy import copy, deepcopy
+          from pathlib import Path
+          from types import SimpleNamespace
+          from unittest.mock import patch
+          def load(name, root):
+              spec=importlib.util.spec_from_file_location(name,root+'py3Dmol/py3Dmol/__init__.py')
+              m=importlib.util.module_from_spec(spec)
+              sys.modules[name]=m
+              with patch('importlib.metadata.version',return_value='3.0.0'),patch.dict(sys.modules,{'IPython':None}):
+                  spec.loader.exec_module(m)
+              m.time=SimpleNamespace(time=lambda:1760000000.25)
+              m._has_IPython=True
+              m.sent=[]
+              def send(payload,metadata):
+                  assert payload['text/html']==payload['application/3dmoljs_load.v0'] and metadata=={}
+                  m.sent.append(payload['text/html'])
+              m.IPython=SimpleNamespace(display=SimpleNamespace(publish_display_data=send))
+              return m
+          def make(m,init):
+              if init=='data':
+                  v=m.view(data=pdb,format='pdb')
+              else:
+                  v=m.view()
+                  v.addModel(pdb,'pdb')
+              for chain,resi,b in records:
+                  v.setStyle({'chain':chain,'resi':resi},{'cartoon':{'color':'red' if b>30 else 'blue'}})
+              v.zoomTo()
+              if init=='exported':v.write_html()
+              return v
+
+          import os
+          which,stem,limit,n,init,save=sys.argv[1:]
+          limit,n=int(limit),int(n)
+          root='original/' if which=='base' else ''
+          m=load('py3Dmol',root)
+          assert Path(m.__file__).samefile(root+'py3Dmol/py3Dmol/__init__.py')
+          pdb=Path('tests/test_structs/'+stem+'.pdb').read_text()
+          rows=[(s[21],int(s[22:26]),float(s[60:66])) for s in pdb.splitlines() if s.startswith('ATOM  ') and s[12:16].strip()=='CA' and s[16] in ' A']
+          assert len(rows)=={'1gzx':574,'1YCR':98}[stem]
+          records=rows[:limit]
+          assert len(records)==limit
+          gc.collect()
+          t0=time.perf_counter_ns()
+          v=make(m,init)
+          t1=time.perf_counter_ns()
+          children=[copy(v)for _ in range(n)]
+          t2=time.perf_counter_ns()
+          for i,c in enumerate(children):
+              c.setStyle({'chain':'A'},{'cartoon':{'color':f'#{i*756817:06x}'}})
+          out=[c.write_html() for c in children]
+          t3=time.perf_counter_ns()
+          # Verification is outside all timed intervals. Buffer the full outputs
+          # through the end of measurement but never preload a reference into the worker.
+          assert len(set(out))==len(children)==n
+          assert len(set(map(id,children)))==n
+          assert v.startjs.count('.setStyle(')==limit and v.updatejs.count('.setStyle(')==limit
+          assert all(s.count('.setStyle(')==limit+1 for s in out)
+          total=0
+          for i,s in enumerate(out):
+              file=Path('expected-'+str(i)+'.html')
+              data=s.encode()
+              if save=='save':
+                  file.write_bytes(data)
+              else:
+                  assert file.read_bytes()==data
+              total+=len(data)
+          print(json.dumps([(t1-t0)/1e6,(t2-t1)/1e6,(t3-t2)/1e6,(t3-t0)/1e6,total]))
+
+          PY
+          python -Bu - <<'PY'
+
+          import sys,statistics as st,itertools,subprocess,os,json
+          print('ORDER base then trial, medians in ms; each process starts fresh. IDs use a fixed clock. Timed intervals exclude PDB loading, imports, parsing the residue list and checking the HTML.')
+          print('SEGMENTS create+styles, clone, recolor+export, total')
+          sets=[('1YCR',1,'add'),('1YCR',98,'add'),('1gzx',1,'add'),('1gzx',574,'add'),('1gzx',574,'data')]
+          for stem,limit,init in sets:
+              data={(n,m):[] for n in (1,20) for m in ('base','trial')}
+              cases=list(data)
+              # Balance period and first-order carryover across both versions and both counts.
+              orders=((0,1,3,2),(1,2,0,3),(2,3,1,0),(3,0,2,1))
+              def run(n,mod,save='read'):
+                  r=subprocess.check_output([sys.executable,'-B','worker.py',mod,stem,str(limit),str(n),init,save],text=True)
+                  return json.loads(r)
+              master=run(20,'base','save')
+              for i in range(12):
+                  for k in orders[i%4]:
+                      n,mod=cases[k]
+                      a=run(n,mod)
+                      assert a[4]*20==master[4]*n
+                      data[n,mod].append(a[:4])
+              for n in (1,20):
+                  x,y=data[n,'base'],data[n,'trial']
+                  assert len(x)==len(y)==12
+                  print('RAW',stem,limit,init,n,x,y)
+                  print('MATCH',stem,limit,init,n,'24 fresh processes HTML bytes each',master[4]*n//20)
+                  print('MEDIANS',stem,limit,init,n,*[[round(st.median(z),5)for z in zip(*seq)]for seq in (x,y)])
+                  saving=[100*(1-b[-1]/a[-1])for a,b in zip(x,y)]
+                  print('TOTAL',stem,limit,init,n,'paired_pct',round(st.median(saving),3),'wins',sum(v>0 for v in saving))
+
+          PY
+          git diff --exit-code HEAD -- py3Dmol tests
