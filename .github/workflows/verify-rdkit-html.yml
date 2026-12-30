@@ -1,0 +1,124 @@
+name: Compare IPython display output and timing via RDKit drawMols3D
+on:
+  push:
+    branches: ['verify/py3dmol-rdkit-8502d3a']
+permissions:
+  contents: read
+jobs:
+  rdkit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 8502d3a97c05f64d628a465b7eb8433976c9bda4
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /py3Dmol/
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Install each Python package separately
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 8502d3a97c05f64d628a465b7eb8433976c9bda4
+          test "$(git rev-parse HEAD^)" = 6f31091f35974f87d7e4416bea5c1a53deb3c78b
+          git diff --check HEAD^ HEAD
+          mkdir oldsrc
+          git archive HEAD^ py3Dmol | tar -x -C oldsrc
+          python -m pip install -q ipython==9.19.1 rdkit==2026.9.3 numpy==2.6.0
+          python -m pip install -q --no-deps --target prior ./oldsrc/py3Dmol
+          python -m pip install -q --no-deps --target proposed ./py3Dmol
+          cmp prior/py3Dmol/__init__.py oldsrc/py3Dmol/py3Dmol/__init__.py
+          cmp proposed/py3Dmol/__init__.py py3Dmol/py3Dmol/__init__.py
+      - name: Read tracked RDKit sample data and compare IPython output
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 "https://raw.githubusercontent.com/rdkit/rdkit/2e30bdab1c202f3639c4feae90523c4779dcc915/Docs/Book/data/cdk2.sdf" -o cdk2.sdf
+          test "$(stat -c %s cdk2.sdf)" = 160134
+          curl --fail --silent --show-error --location --retry 3 "https://raw.githubusercontent.com/rdkit/rdkit/2e30bdab1c202f3639c4feae90523c4779dcc915/Docs/Book/data/bzr.sdf" -o bzr.sdf
+          test "$(stat -c %s bzr.sdf)" = 326470
+          cat > check_rdkit.py <<'PY'
+          import json,sys,platform,time,statistics as st,os
+          from types import SimpleNamespace
+          from pathlib import Path
+          from IPython.core.interactiveshell import InteractiveShell
+          from IPython.utils.capture import capture_output
+          import IPython
+          import py3Dmol as pm
+          import rdkit
+          from rdkit import Chem
+          from rdkit.Chem.Draw import IPythonConsole as display
+          
+          shell=InteractiveShell.instance()
+          assert Path(pm.__file__).samefile(Path(sys.argv[1])/'py3Dmol/__init__.py')
+          assert display.py3Dmol is pm
+          pm.time=SimpleNamespace(time=lambda:1760000000.25)
+          meta=[platform.python_version(),rdkit.__version__,IPython.__version__,pm.__version__,pm.__file__]
+          def run(mols):
+              with capture_output() as cap:
+                  start=time.perf_counter_ns()
+                  display.drawMols3D(mols)
+                  ms=(time.perf_counter_ns()-start)/1e6
+              assert len(cap.outputs)==1,len(cap.outputs)
+              data=cap.outputs[0].data
+              s=data['text/html']
+              assert s==data['application/3dmoljs_load.v0']
+              assert s.count('.addModel(')==len(mols),(len(mols),s.count('.addModel('))
+              assert s.count('.setStyle(')>=len(mols)
+              return ms,s
+          
+          panels=[]
+          for tag,n in [('cdk2',47),('bzr',163)]:
+              supplier=Chem.SDMolSupplier(tag+'.sdf')
+              assert len(supplier)==n
+              items=list(supplier)
+              missing=[i for i,m in enumerate(items)if m is None]
+              mols=[m for m in items if m is not None]
+              assert mols and all(m.GetNumConformers()==1 and m.GetConformer().Is3D()for m in mols)
+              for count in ([1,8,len(mols)] if tag=='cdk2'else [len(mols)]):
+                  batch=mols[:count]
+                  _,ref=run(batch)
+                  samples=[]
+                  for j in range(5):
+                      ms,s=run(batch)
+                      assert s==ref
+                      samples.append(ms)
+                  panels.append([tag,count,missing,len(ref.encode()),st.median(samples),ref])
+          print(json.dumps([meta,panels]))
+          PY
+          python -Bu - <<'PY'
+          import os,subprocess,sys,statistics as st,json
+          from pathlib import Path
+          print('CPU',next(z for z in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in z))
+          refs={}
+          times={}
+          names=['prior','proposed']
+          for i in range(-2,12):
+              for k in (i%2,1-i%2):
+                  name=names[k]
+                  env=dict(os.environ,PYTHONPATH=str(Path(name).resolve()),PYTHONHASHSEED='93',OPENBLAS_NUM_THREADS='1',OMP_NUM_THREADS='1')
+                  raw=subprocess.check_output([sys.executable,'-B','check_rdkit.py',name],env=env,text=True,timeout=120)
+                  meta,items=json.loads(raw.strip().splitlines()[-1])
+                  assert len(items)==4
+                  if i==-2:print('ENV',name,meta)
+                  for tag,count,missing,size,ms,value in items:
+                      key=(tag,count)
+                      if i==-2 and k==0:
+                          refs[key]=(missing,size,value)
+                          times[key]=[[],[]]
+                          print('INPUT',tag,count,'unreadable',missing,'html_bytes',size)
+                      assert refs[key]==(missing,size,value)
+                      if i>=0:times[key][k].append(ms)
+              print('MATCH',i,'both MIME types in all four panels')
+          assert len(times)==4
+          for key,(a,b) in times.items():
+              assert len(a)==len(b)==12
+              print('RAW',*key,json.dumps([a,b]))
+              print('RESULT',*key,'median_ms',st.median(a),st.median(b),'paired_percent',st.median(100*(1-y/x)for x,y in zip(a,b)),'wins',sum(y<x for x,y in zip(a,b)))
+          print('VERIFIED 28 processes, 4 panels, one warmup and five measured calls per panel, same HTML after fixing the display id.')
+          PY
+          git diff --exit-code HEAD -- py3Dmol/py3Dmol/__init__.py
