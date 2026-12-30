@@ -231,6 +231,8 @@ viewer_ready_UNIQUEID.catch(function(error) {
         self.endjs = finish + 'return viewer_UNIQUEID;\n' + self.endjs
                 
         if viewergrid:
+            # Grid setup belongs to the initial script, not to pending updates.
+            start = self._script_parts('startjs')
             for r in range(viewergrid[0]):
                 for c in range(viewergrid[1]):
                     cmds = ''
@@ -249,14 +251,14 @@ viewer_ready_UNIQUEID.catch(function(error) {
                               f = format[r][c]
                         except:
                             f = format
-                        self.startjs += f"viewergrid_UNIQUEID[{r}][{c}].addModel({json.dumps(d)},{json.dumps(f) if f else 'undefined'},{json.dumps(options) if options else 'undefined'});\n"
+                        start.append(f"viewergrid_UNIQUEID[{r}][{c}].addModel({json.dumps(d)},{json.dumps(f) if f else 'undefined'},{json.dumps(options) if options else 'undefined'});\n")
                     if style:
                         try:
                             s = style[r][c]
                         except:
                             s = style
                         cmds += "viewergrid_UNIQUEID[%d][%d].setStyle(%s);\n"%(r,c,json.dumps(s))
-                    self.startjs += cmds+"viewergrid_UNIQUEID[%d][%d].zoomTo();"%(r,c) 
+                    start.append(cmds+"viewergrid_UNIQUEID[%d][%d].zoomTo();"%(r,c))
                     self.endjs = "viewergrid_UNIQUEID[%d][%d].render();\n"%(r,c)+self.endjs;
         else:
             cmds = ''
@@ -267,6 +269,39 @@ viewer_ready_UNIQUEID.catch(function(error) {
             self.startjs += cmds + "viewer_UNIQUEID.zoomTo();\n"
             self.endjs = "viewer_UNIQUEID.render();\n" + self.endjs;
             
+
+    def _script_parts(self, name):
+        # Copies and unpickled views start with plain strings.
+        parts = self.__dict__[name]
+        return [parts] if isinstance(parts, str) else parts
+
+    @property
+    def startjs(self):
+        return ''.join(self._script_parts('startjs'))
+
+    @startjs.setter
+    def startjs(self, value):
+        self.__dict__['startjs'] = [value]
+
+    @property
+    def updatejs(self):
+        return ''.join(self._script_parts('updatejs'))
+
+    @updatejs.setter
+    def updatejs(self, value):
+        self.__dict__['updatejs'] = [value]
+
+    def _queue(self, cmd):
+        for name in ('startjs', 'updatejs'):
+            parts = self._script_parts(name)
+            parts.append(cmd)
+            self.__dict__[name] = parts
+
+    def __reduce_ex__(self, protocol):
+        # Share immutable scripts on shallow copy and keep the original pickle
+        # format. Let Python handle the rest of the state, including subclass slots.
+        self.__dict__.update(startjs=self.startjs, updatejs=self.updatejs)
+        return super().__reduce_ex__(protocol)
 
     @using_ipython
     def show(self):
@@ -286,7 +321,7 @@ viewer_ready_UNIQUEID.catch(function(error) {
     def _make_html(self):
         self.uniqueid = str(time.time()).replace('.','')
         self.updatejs = ''
-        html = (self.startjs+self.endjs).replace('UNIQUEID',self.uniqueid)
+        html = ''.join([*self._script_parts('startjs'), self.endjs]).replace('UNIQUEID',self.uniqueid)
         return html
 
     @using_ipython
@@ -387,8 +422,7 @@ viewer_ready_UNIQUEID.catch(function(error) {
           cmd = cmd.rstrip(',')
           cmd += ');\n';
 
-          self.viewer.startjs += cmd
-          self.viewer.updatejs += cmd
+          self.viewer._queue(cmd)
           return self.viewer
         return makejs #return from getattr
 
@@ -457,8 +491,7 @@ viewer_ready_UNIQUEID.catch(function(error) {
             else:
                 cmd = make_viewer_cmd('viewer_UNIQUEID',name,*args,**kwargs)
 
-            self.startjs += cmd
-            self.updatejs += cmd
+            self._queue(cmd)
             if print_result:
                 self.update()
                 return "Inspect the JavaScript console for your requested result."
