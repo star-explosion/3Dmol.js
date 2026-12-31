@@ -1,0 +1,1440 @@
+name: Verify py3Dmol scripts, UI, Jupyter and single molecule performance
+on:
+  push:
+    branches: ['verify/buffer-view-scripts-6f31091']
+permissions:
+  contents: read
+jobs:
+  python:
+    if: github.repository == 'star-explosion/3Dmol.js'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, python: '3.12'}
+          - {os: ubuntu-24.04-arm, python: '3.12'}
+          - {os: ubuntu-24.04, python: '3.14'}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 80521bd9ff5a434048019a2d6f3102828670205e
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /py3Dmol/py3Dmol/
+            /tests/examples/
+            /tests/test_structs/1YCR.pdb
+            /tests/test_structs/1gzx.pdb
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: de62ea1364b7851745fc47eef19f960c418dac1d
+          path: queue_only
+          persist-credentials: false
+          sparse-checkout: py3Dmol
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Test both revisions with the same regression tests
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 80521bd9ff5a434048019a2d6f3102828670205e
+          test "$(git rev-parse HEAD^)" = 6f31091f35974f87d7e4416bea5c1a53deb3c78b
+          git diff --stat HEAD^ HEAD
+          git diff --check HEAD^ HEAD
+          git diff --exit-code HEAD^ HEAD -- tests/test_structs
+          python -V
+          lscpu | grep -E 'Architecture|Model name'
+          mkdir -p original/py3Dmol/py3Dmol original/tests
+          git show HEAD^:py3Dmol/py3Dmol/__init__.py > original/py3Dmol/py3Dmol/__init__.py
+          cp -r tests/examples original/tests/
+          (cd original && python -B -m unittest discover -v -s tests/examples -p 'test_python_*.py')
+          python -B -m unittest discover -v -s tests/examples -p 'test_python_*.py'
+      - name: Compare exact scripts and time the complete Python operation
+        run: |
+          set -euo pipefail
+          python -Bu - <<'PY'
+          import gc, io, importlib.util, json, pickle, platform, statistics, sys, time, tracemalloc
+          from copy import copy, deepcopy
+          from pathlib import Path
+          from types import SimpleNamespace
+          from unittest.mock import patch
+          def load(name, root):
+              spec=importlib.util.spec_from_file_location(name,root+'py3Dmol/py3Dmol/__init__.py')
+              m=importlib.util.module_from_spec(spec)
+              sys.modules[name]=m
+              with patch('importlib.metadata.version',return_value='3.0.0'),patch.dict(sys.modules,{'IPython':None}):
+                  spec.loader.exec_module(m)
+              m.time=SimpleNamespace(time=lambda:1760000000.25)
+              m._has_IPython=True
+              m.sent=[]
+              def send(payload,metadata):
+                  assert payload['text/html']==payload['application/3dmoljs_load.v0'] and metadata=={}
+                  m.sent.append(payload['text/html'])
+              m.IPython=SimpleNamespace(display=SimpleNamespace(publish_display_data=send))
+              return m
+          old=load('prior','original/')
+          new=load('proposed','')
+          print('ENV',platform.python_version(),platform.machine(),old.__file__,new.__file__)
+          text='4\nlabel\nC 0 0 0\nC 1 0 0\nH 0 1 0\nO 0 0 1\n'
+          def walk(m, options, action):
+              m.sent.clear()
+              v=m.view(**options)
+              parts=[]
+              def observe(w):
+                  assert type(w.startjs) is type(w.updatejs) is str
+                  parts.append((w.startjs,w.endjs,w.updatejs,w.uniqueid,tuple(m.sent)))
+              observe(v)
+              grid=options.get('viewergrid')
+              kw={'viewer':(0,grid[1]-1)} if grid else {}
+              assert v.addModel(text,'xyz') is v
+              model=v.getModel(0,**kw)
+              assert model.setStyle({},dict(stick={})) is v
+              v.addLabel('α-糖 "a", 🧪'+chr(92),{'position':dict(x=1,y=0,z=2)},**kw)
+              observe(v)
+              if action=='show': v.show()
+              if action=='insert':v.insert('target')
+              if action=='auto':v.update()
+              if action=='repr':v._repr_html_()
+              if action=='write':parts.append(v.write_html())
+              if action=='manual':
+                  v.startjs+='/*α*/'
+                  v.updatejs='/*once*/'
+              observe(v)
+              for i in range(4):
+                  v.zoomTo({'resi':i},**kw)
+                  model.setStyle({'index':i},{'sphere':{}})
+                  if i%2==0:v.update()
+                  observe(v)
+              v.update()
+              v.update()
+              observe(v)
+              parts.append(v.print_to_console_getView(**kw))
+              observe(v)
+              prev=v.startjs,v.updatejs
+              for fork in (copy(v),deepcopy(v),pickle.loads(pickle.dumps(v))):
+                  fork.rotate(4,'x')
+                  fork.getModel(**kw).hide()
+                  observe(fork)
+                  parts.append(fork.write_html())
+                  assert prev==(v.startjs,v.updatejs)
+              v.zoomTo().setBackgroundColor('red')
+              f=io.StringIO()
+              v.write_html(f,fullpage=True)
+              observe(v)
+              parts.extend([f.getvalue(),v.write_html(),v.write_html()])
+              if grid:
+                  for k in [(-1,0),(0,grid[1]),(0,)]:
+                      try:v.zoomTo(viewer=k)
+                      except ValueError as e:parts.append(e.args)
+                      else:raise AssertionError('expected a grid error')
+              return parts
+          count=0
+          for opts in [{},{'query':'pdb:1ubq'},dict(data=text,format='xyz',edit=True),dict(trajectory=True,learning=True),dict(viewergrid=(2,3)),dict(viewergrid=(1,1),query='pdb:1ubq',edit=True),dict(viewergrid=(1,2),data=[[text,text]],format='xyz')]:
+              for action in ('none','manual','show','insert','auto','repr','write'):
+                  assert walk(old,opts,action)==walk(new,opts,action),(opts,action)
+                  count+=1
+          print('MATCH histories',count)
+          def run(m, mode, n):
+              m.sent.clear()
+              if mode=='data':
+                  view=m.view(data=pdb,format='pdb')
+              else:
+                  view=m.view()
+                  view.addModel(pdb,'pdb')
+              if mode=='updates':view.show()
+              target=view.getModel(0) if mode=='model' else view
+              for i in range(n):
+                  chain,resi,b=records[i]
+                  target.setStyle({'chain':chain,'resi':resi},{'cartoon':{'color':'red' if b>30 else 'blue'}})
+                  if mode=='updates' and i%32==31:view.update()
+              if mode=='updates':view.update()
+              return view.write_html(),tuple(m.sent)
+          for stem,total in [('1YCR',98),('1gzx',574)]:
+              pdb=Path('tests/test_structs/'+stem+'.pdb').read_text()
+              records=[(s[21],int(s[22:26]),float(s[60:66])) for s in pdb.splitlines() if s.startswith('ATOM  ') and s[12:16].strip()=='CA' and s[16] in ' A']
+              assert len(records)==total and len(set(r[:2]for r in records))==total
+              cases=[('data',0),('add',1),('data',total),('model',total),('updates',total)]
+              if total>100:cases.extend([('data',i)for i in (16,64,256)])
+              for mode,n in cases:
+                  times=[[],[]]
+                  expected=run(old,mode,n)
+                  assert expected==run(new,mode,n)
+                  assert expected[0].count('.setStyle(')==n
+                  for i in range(12):
+                      for k in (i%2,1-i%2):
+                          gc.collect()
+                          start=time.perf_counter_ns()
+                          out=run([old,new][k],mode,n)
+                          ms=(time.perf_counter_ns()-start)/1e6
+                          assert out==expected
+                          times[k].append(ms)
+                          del out
+                  peaks=[]
+                  for m in (old,new):
+                      gc.collect()
+                      tracemalloc.start()
+                      out=run(m,mode,n)
+                      peaks.append(tracemalloc.get_traced_memory()[1])
+                      tracemalloc.stop()
+                      assert out==expected
+                      del out
+                  a,b=times
+                  med=statistics.median
+                  print('TIMES',stem,mode,n,json.dumps(times))
+                  print('RESULT',stem,mode,n,'bytes',len(expected[0].encode()),'ms',round(med(a),4),round(med(b),4),'ratio',round(med(a)/med(b),3),'save',round(med([100*(1-y/x) for x,y in zip(a,b)]),2),'wins',sum(x>y for x,y in zip(a,b)),'peak',peaks)
+          print('VERIFIED byte-identical HTML and mock IPython output in all benchmark rounds')
+          PY
+          git diff --exit-code HEAD -- py3Dmol/py3Dmol/__init__.py tests/examples/test_python_ui.py tests/test_structs
+      - name: Compare constructor grids and check isolation when inspecting a copy
+        run: |
+          set -euo pipefail
+          python -Bu - <<'PY'
+          import gc, io, importlib.util, json, pickle, platform, statistics, sys, time, tracemalloc
+          from copy import copy, deepcopy
+          from pathlib import Path
+          from types import SimpleNamespace
+          from unittest.mock import patch
+          def load(name, root):
+              spec=importlib.util.spec_from_file_location(name,root+'py3Dmol/py3Dmol/__init__.py')
+              m=importlib.util.module_from_spec(spec)
+              sys.modules[name]=m
+              with patch('importlib.metadata.version',return_value='3.0.0'),patch.dict(sys.modules,{'IPython':None}):
+                  spec.loader.exec_module(m)
+              m.time=SimpleNamespace(time=lambda:1760000000.25)
+              m._has_IPython=True
+              m.sent=[]
+              def send(payload,metadata):
+                  assert payload['text/html']==payload['application/3dmoljs_load.v0'] and metadata=={}
+                  m.sent.append(payload['text/html'])
+              m.IPython=SimpleNamespace(display=SimpleNamespace(publish_display_data=send))
+              return m
+          old=load('prior','original/')
+          new=load('proposed','')
+          from itertools import permutations
+          queue=load('queue_only','queue_only/')
+          def independent(mod):
+              class InspectView(mod.view):
+                  def __getstate__(self):
+                      size=len(self.startjs)+len(self.updatejs)
+                      return dict(vars(self),script_size=size)
+              v=InspectView().zoomTo()
+              before=(v.startjs,v.updatejs)
+              c=copy(v)
+              c.getModel().hide()
+              assert c.script_size==sum(map(len,before))
+              assert '.hide(' in c.updatejs and '.hide(' in c.startjs
+              return (v.startjs,v.updatejs)==before
+          versions=[old,queue,new]
+          independence=[independent(m) for m in versions]
+          print('COPY separate scripts after getstate reads',independence)
+          assert independence==[True,False,True]
+          pdb=[Path('tests/test_structs/'+f+'.pdb').read_text() for f in ['1YCR','1gzx']]
+          def run(m):
+              v=m.view(width=640,height=480,viewergrid=(rows,cols),linked=False,data=data,format='pdb',style=styles)
+              return v.write_html()
+          orders=list(permutations(range(3)))
+          checked=0
+          for rows,cols in [(1,1),(1,2),(2,2),(2,4),(4,4)]:
+              data=[[pdb[(i+j)%2] for j in range(cols)] for i in range(rows)]
+              styles=[[{'cartoon':{'color':'red' if (i+j)%2==0 else 'blue'}} for j in range(cols)]for i in range(rows)]
+              expected=run(old)
+              assert expected.count('.addModel(')==rows*cols
+              assert expected.count('.zoomTo(')==rows*cols
+              timings=[[],[],[]]
+              for k in range(-2,12):
+                  for i in orders[k%6]:
+                      start=time.perf_counter_ns()
+                      html=run(versions[i])
+                      ms=(time.perf_counter_ns()-start)/1e6
+                      assert html==expected
+                      checked+=1
+                      del html
+                      if k>=0:timings[i].append(ms)
+              peaks=[]
+              for m in versions:
+                  sizes=[]
+                  for _ in range(3):
+                      gc.collect()
+                      tracemalloc.start()
+                      html=run(m)
+                      sizes.append(tracemalloc.get_traced_memory()[1])
+                      tracemalloc.stop()
+                      assert html==expected
+                      checked+=1
+                      del html
+                  peaks.append(statistics.median(sizes))
+              print('GRID_RAW',rows*cols,json.dumps(timings))
+              med=statistics.median
+              pct=[round(med([100*(1-b/a) for a,b in zip(timings[i],timings[2])]),3) for i in [0,1]]
+              wins=[sum(a>b for a,b in zip(timings[i],timings[2])) for i in [0,1]]
+              print('GRID_RESULT',rows*cols,len(expected),[round(med(t),4)for t in timings],pct,wins,peaks)
+          assert checked==255
+          print('MATCH grid exports',checked)
+          PY
+  state:
+    if: github.repository == 'star-explosion/3Dmol.js'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 80521bd9ff5a434048019a2d6f3102828670205e
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /py3Dmol/
+            /tests/test_structs/1gzx.pdb
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Install each Python package separately
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 80521bd9ff5a434048019a2d6f3102828670205e
+          test "$(git rev-parse HEAD^)" = 6f31091f35974f87d7e4416bea5c1a53deb3c78b
+          git diff --check HEAD^ HEAD
+          mkdir oldsrc
+          git archive HEAD^ py3Dmol | tar -x -C oldsrc
+          python -m pip install -q ipython
+          python -m pip install -q --no-deps --target prior ./oldsrc/py3Dmol
+          python -m pip install -q --no-deps --target proposed ./py3Dmol
+          cmp prior/py3Dmol/__init__.py oldsrc/py3Dmol/py3Dmol/__init__.py
+          cmp proposed/py3Dmol/__init__.py py3Dmol/py3Dmol/__init__.py
+      - name: Capture IPython updates and exchange views between installations
+        run: |
+          set -euo pipefail
+          cat > check.py <<'PY'
+          import sys, pickle, copy, json, platform
+          from pathlib import Path
+          from types import SimpleNamespace
+          import py3Dmol as pm
+          from IPython.core.interactiveshell import InteractiveShell
+          from IPython.utils.capture import capture_output
+          import IPython
+          mode, tag, *sources=sys.argv[1:]
+          assert Path(pm.__file__).samefile(Path(tag)/'py3Dmol/__init__.py')
+          print('ENV',tag,platform.python_version(),pm.__version__,IPython.__version__,pm.__file__)
+          shell=InteractiveShell.instance()
+          pm.time=SimpleNamespace(time=lambda:1760000000.25)
+          pdb=Path('tests/test_structs/1gzx.pdb').read_text()
+          def emit(view):
+              with capture_output() as cap:
+                  view.update()
+                  view.getModel(0,viewer=(0,0)).setStyle({'chain':'A'},{'stick':{}})
+                  view.update()
+                  view.show()
+                  view.update()
+              scripts=[o.data['text/html']for o in cap.outputs]
+              assert len(scripts)==4
+              assert scripts[0].count('.addLabel(')==1 and scripts[1].count('.setStyle(')==1
+              assert '.addLabel('not in scripts[1] and '.addLabel('in scripts[2] and '.addLabel('not in scripts[3]
+              return [*scripts,view.write_html()]
+          configs=[{},dict(viewergrid=(1,1))]
+          if mode=='make':
+              for i,opts in enumerate(configs):
+                  v=pm.view(data=pdb,format='pdb',**opts)
+                  v.write_html()
+                  v.addLabel('alpha',{'position':{'x':1,'y':1,'z':1}})
+                  with open(f'{tag}-{i}.pkl','wb')as f:pickle.dump(v,f)
+                  Path(f'{tag}-{i}.json').write_text(json.dumps(emit(v)))
+              print('SAVED',tag,len(configs))
+          else:
+              for src in sources:
+                  for i,opts in enumerate(configs):
+                      with open(f'{src}-{i}.pkl','rb')as f:v=pickle.load(f)
+                      state=set(vars(v))
+                      print('STATE',src,tag,i,sorted(state))
+                      if not isinstance(v.startjs,str) or not isinstance(v.updatejs,str):
+                          print('INCOMPATIBLE',src,tag,i,'missing script attributes')
+                          continue
+                      assert emit(v)==json.loads(Path(f'{src}-{i}.json').read_text())
+                      print('MATCH',src,tag,i)
+          PY
+          for tag in prior proposed; do
+            PYTHONPATH=$tag python -B check.py make "$tag"
+          done
+          cmp prior-0.json proposed-0.json
+          cmp prior-1.json proposed-1.json
+          for tag in prior proposed; do
+            PYTHONPATH=$tag python -B check.py read "$tag" prior proposed | tee "$tag-result.txt"
+          done
+          test "$(grep -c '^MATCH ' prior-result.txt)" = 4
+          test "$(grep -c '^MATCH ' proposed-result.txt)" = 4
+  rdkit:
+    if: github.repository == 'star-explosion/3Dmol.js'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 80521bd9ff5a434048019a2d6f3102828670205e
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /py3Dmol/
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Install each Python package separately
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 80521bd9ff5a434048019a2d6f3102828670205e
+          test "$(git rev-parse HEAD^)" = 6f31091f35974f87d7e4416bea5c1a53deb3c78b
+          git diff --check HEAD^ HEAD
+          mkdir oldsrc
+          git archive HEAD^ py3Dmol | tar -x -C oldsrc
+          python -m pip install -q ipython==9.19.1 rdkit==2026.9.3 numpy==2.6.0
+          python -m pip install -q --no-deps --target prior ./oldsrc/py3Dmol
+          python -m pip install -q --no-deps --target proposed ./py3Dmol
+          cmp prior/py3Dmol/__init__.py oldsrc/py3Dmol/py3Dmol/__init__.py
+          cmp proposed/py3Dmol/__init__.py py3Dmol/py3Dmol/__init__.py
+      - name: Read tracked RDKit sample data and compare IPython output
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 "https://raw.githubusercontent.com/rdkit/rdkit/2e30bdab1c202f3639c4feae90523c4779dcc915/Docs/Book/data/cdk2.sdf" -o cdk2.sdf
+          test "$(stat -c %s cdk2.sdf)" = 160134
+          curl --fail --silent --show-error --location --retry 3 "https://raw.githubusercontent.com/rdkit/rdkit/2e30bdab1c202f3639c4feae90523c4779dcc915/Docs/Book/data/bzr.sdf" -o bzr.sdf
+          test "$(stat -c %s bzr.sdf)" = 326470
+          cat > check_rdkit.py <<'PY'
+          import json,sys,platform,time,statistics as st,os
+          from types import SimpleNamespace
+          from pathlib import Path
+          from IPython.core.interactiveshell import InteractiveShell
+          from IPython.utils.capture import capture_output
+          import IPython
+          import py3Dmol as pm
+          import rdkit
+          from rdkit import Chem
+          from rdkit.Chem.Draw import IPythonConsole as display
+          
+          shell=InteractiveShell.instance()
+          assert Path(pm.__file__).samefile(Path(sys.argv[1])/'py3Dmol/__init__.py')
+          assert display.py3Dmol is pm
+          pm.time=SimpleNamespace(time=lambda:1760000000.25)
+          meta=[platform.python_version(),rdkit.__version__,IPython.__version__,pm.__version__,pm.__file__]
+          def run(mols):
+              with capture_output() as cap:
+                  start=time.perf_counter_ns()
+                  display.drawMols3D(mols)
+                  ms=(time.perf_counter_ns()-start)/1e6
+              assert len(cap.outputs)==1,len(cap.outputs)
+              data=cap.outputs[0].data
+              s=data['text/html']
+              assert s==data['application/3dmoljs_load.v0']
+              assert s.count('.addModel(')==len(mols),(len(mols),s.count('.addModel('))
+              assert s.count('.setStyle(')>=len(mols)
+              return ms,s
+          
+          panels=[]
+          for tag,n in [('cdk2',47),('bzr',163)]:
+              supplier=Chem.SDMolSupplier(tag+'.sdf')
+              assert len(supplier)==n
+              items=list(supplier)
+              missing=[i for i,m in enumerate(items)if m is None]
+              mols=[m for m in items if m is not None]
+              assert mols and all(m.GetNumConformers()==1 and m.GetConformer().Is3D()for m in mols)
+              for count in ([1,8,len(mols)] if tag=='cdk2'else [len(mols)]):
+                  batch=mols[:count]
+                  _,ref=run(batch)
+                  samples=[]
+                  for j in range(5):
+                      ms,s=run(batch)
+                      assert s==ref
+                      samples.append(ms)
+                  panels.append([tag,count,missing,len(ref.encode()),st.median(samples),ref])
+          print(json.dumps([meta,panels]))
+          PY
+          python -Bu - <<'PY'
+          import os,subprocess,sys,statistics as st,json
+          from pathlib import Path
+          print('CPU',next(z for z in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in z))
+          refs={}
+          times={}
+          names=['prior','proposed']
+          for i in range(-2,12):
+              for k in (i%2,1-i%2):
+                  name=names[k]
+                  env=dict(os.environ,PYTHONPATH=str(Path(name).resolve()),PYTHONHASHSEED='93',OPENBLAS_NUM_THREADS='1',OMP_NUM_THREADS='1')
+                  raw=subprocess.check_output([sys.executable,'-B','check_rdkit.py',name],env=env,text=True,timeout=120)
+                  meta,items=json.loads(raw.strip().splitlines()[-1])
+                  assert len(items)==4
+                  if i==-2:print('ENV',name,meta)
+                  for tag,count,missing,size,ms,value in items:
+                      key=(tag,count)
+                      if i==-2 and k==0:
+                          refs[key]=(missing,size,value)
+                          times[key]=[[],[]]
+                          print('INPUT',tag,count,'unreadable',missing,'html_bytes',size)
+                      assert refs[key]==(missing,size,value)
+                      if i>=0:times[key][k].append(ms)
+              print('MATCH',i,'both MIME types in all four panels')
+          assert len(times)==4
+          for key,(a,b) in times.items():
+              assert len(a)==len(b)==12
+              print('RAW',*key,json.dumps([a,b]))
+              print('RESULT',*key,'median_ms',st.median(a),st.median(b),'paired_percent',st.median(100*(1-y/x)for x,y in zip(a,b)),'wins',sum(y<x for x,y in zip(a,b)))
+          print('VERIFIED 28 processes, 4 panels, one warmup and five measured calls per panel, same HTML after fixing the display id.')
+          PY
+          git diff --exit-code HEAD -- py3Dmol/py3Dmol/__init__.py
+  suite:
+    if: github.repository == 'star-explosion/3Dmol.js'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 38
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 80521bd9ff5a434048019a2d6f3102828670205e
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+      - name: Verify commits and build development and production bundles
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 80521bd9ff5a434048019a2d6f3102828670205e
+          test "$(git rev-parse HEAD^)" = 6f31091f35974f87d7e4416bea5c1a53deb3c78b
+          git diff --check HEAD^ HEAD
+          node --version
+          npm --version
+          npm ci --no-audit --no-fund
+      - name: Run the full npm suite, including Python examples and browser checks
+        run: |
+          set -euo pipefail
+          export PUPPETEER_EXECUTABLE_PATH="$(command -v google-chrome)"
+          "$PUPPETEER_EXECUTABLE_PATH" --version
+          python3 --version
+          npm test
+          git diff --exit-code HEAD -- py3Dmol/py3Dmol/__init__.py tests/examples/test_python_ui.py
+      - name: Check initial and recolored exports, single-view updates and the existing grid error
+        run: |
+          set -euo pipefail
+          export PUPPETEER_EXECUTABLE_PATH="$(command -v google-chrome)"
+          "$PUPPETEER_EXECUTABLE_PATH" --version
+          mkdir -p original/py3Dmol/py3Dmol
+          git show HEAD^:py3Dmol/py3Dmol/__init__.py > original/py3Dmol/py3Dmol/__init__.py
+          python3 -Bu - <<'PY'
+          import gc, io, importlib.util, json, pickle, platform, statistics, sys, time, tracemalloc
+          from copy import copy, deepcopy
+          from pathlib import Path
+          from types import SimpleNamespace
+          from unittest.mock import patch
+          def load(name, root):
+              spec=importlib.util.spec_from_file_location(name,root+'py3Dmol/py3Dmol/__init__.py')
+              m=importlib.util.module_from_spec(spec)
+              sys.modules[name]=m
+              with patch('importlib.metadata.version',return_value='3.0.0'),patch.dict(sys.modules,{'IPython':None}):
+                  spec.loader.exec_module(m)
+              m.time=SimpleNamespace(time=lambda:1760000000.25)
+              m._has_IPython=True
+              m.sent=[]
+              def send(payload,metadata):
+                  assert payload['text/html']==payload['application/3dmoljs_load.v0'] and metadata=={}
+                  m.sent.append(payload['text/html'])
+              m.IPython=SimpleNamespace(display=SimpleNamespace(publish_display_data=send))
+              return m
+          old=load('prior','original/')
+          new=load('proposed','')
+          pdbs=[Path('tests/test_structs/'+stem+'.pdb').read_text() for stem in ['1YCR','1gzx']]
+          for case in ['grid','styled']:
+              pair=[]
+              for m in [old,new]:
+                  m.sent.clear()
+                  if case=='grid':
+                      a,b=pdbs
+                      red={'cartoon':{'color':'red'}}
+                      blue={'cartoon':{'color':'blue'}}
+                      v=m.view(width=640,height=480,viewergrid=(2,2),linked=False,
+                               data=[[a,b],[b,a]],format='pdb',style=[[red,blue],[blue,red]])
+                      assert v.updatejs==''
+                      v.setBackgroundColor('white')
+                      html=v.write_html()
+                      v.getModel(viewer=(0,0)).setStyle({},{'cartoon':{'color':0x00ff00}})
+                  else:
+                      b=pdbs[1]
+                      v=m.view(width=640,height=480,data=b,format='pdb')
+                      records=[(s[21],int(s[22:26]),float(s[60:66])) for s in b.splitlines() if s.startswith('ATOM  ') and s[12:16].strip()=='CA' and s[16] in ' A']
+                      assert len(records)==574
+                      for chain,resi,temp in records:
+                          v.setStyle({'chain':chain,'resi':resi},{'cartoon':{'color':'red' if temp>30 else 'blue'}})
+                      html=v.write_html()
+                      v.setStyle({},{'cartoon':{'color':0x00ff00}})
+                  v.update()
+                  assert len(m.sent)==1 and v.updatejs==''
+                  pair.append(dict(html=html,update=m.sent[0],id=v.uniqueid,full=v.write_html()))
+              assert pair[0]==pair[1]
+              print('EXPORT',case,len(html),len(m.sent[0]))
+              Path(case+'.json').write_text(json.dumps(pair))
+          PY
+          node <<'JS'
+          const fs=require('node:fs'), assert=require('node:assert/strict'), puppeteer=require('puppeteer');
+          const core=fs.readFileSync('build/3Dmol.js');
+          async function read(page, scene, grid) {
+            return page.evaluate(async (id,grid) => {
+              await window['viewer_ready_'+id];
+              const view=window['viewer_'+id];
+              const cells=grid?view.getConfig().viewers.flat():[view];
+              const canvas=view.getCanvas(), image=document.createElement('canvas');
+              image.width=canvas.width;
+              image.height=canvas.height;
+              const ctx=image.getContext('2d');
+              ctx.drawImage(canvas,0,0);
+              const colors=[0,0,0],pixels=ctx.getImageData(0,0,image.width,image.height).data;
+              for(let i=0;i<pixels.length;i+=4) {
+                if(pixels[i+3]<200)continue;
+                const r=pixels[i],g=pixels[i+1],b=pixels[i+2];
+                if(r>g+40 && r>b+40)colors[0]++;
+                if(g>r+40 && g>b+40)colors[1]++;
+                if(b>r+40 && b>g+40)colors[2]++;
+              }
+              return {atoms:cells.map(x=>x.selectedAtoms({}).length),colors,
+                      shape:[image.width,image.height],png:image.toDataURL()};
+            },scene.id,grid);
+          }
+          (async()=>{
+            const browser=await puppeteer.launch({headless:true,args:['--no-sandbox','--enable-unsafe-swiftshader']});
+            try {
+              for(const key of ['grid','styled']){
+                const pair=JSON.parse(fs.readFileSync(key+'.json','utf8'));
+                let reference;
+                for(const scene of pair){
+                  const page=await browser.newPage(), errors=[], requests=[];
+                  page.on('pageerror',e=>errors.push(e.message));
+                  await page.setViewport({width:680,height:520,deviceScaleFactor:1});
+                  const uri=JSON.parse(scene.html.match(/loadScriptAsync\(("[^"]+")\)/)[1]);
+                  await page.setRequestInterception(true);
+                  page.on('request',req=>{
+                    requests.push(req.url());
+                    if(req.url()===uri)return req.respond({status:200,contentType:'text/javascript',body:core});
+                    return req.abort();
+                  });
+                  const t=performance.now();
+                  await page.setContent(scene.html);
+                  const a=await read(page,scene,key==='grid');
+                  const ms=performance.now()-t;
+                  const command=scene.update.match(/<script>([\s\S]+)<\/script>/)[1];
+                  await page.addScriptTag({content:command});
+                  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+                  const updated=await read(page,scene,key==='grid');
+                  if(key==='grid'){
+                    console.log('GRID_LIVE',reference?'new':'base',JSON.stringify(errors));
+                    assert.deepEqual(errors,['viewergrid_'+scene.id+' is not defined']);
+                    assert.ok(a.png===updated.png);
+                    errors.length=0;
+                  }else{
+                    assert.deepEqual(errors,[]);
+                    assert.ok(a.png!==updated.png && updated.colors[1]>a.colors[1]+50);
+                    assert.deepEqual(a.atoms,updated.atoms);
+                    console.log('LIVE',reference?'new':'base',JSON.stringify(updated.colors));
+                  }
+                  assert.deepEqual(requests,[uri]);
+                  await page.goto('about:blank');
+                  requests.length=0;
+                  await page.setContent(scene.full);
+                  const b=await read(page,scene,key==='grid');
+                  console.log('SCENE',key,reference?'new':'base',JSON.stringify([a.atoms,a.shape,a.colors,b.colors,Math.round(ms)]));
+                  assert.deepEqual(errors,[]);
+                  assert.deepEqual(requests,[uri]);
+                  assert.ok(a.shape[0]>=640 && a.shape[1]>=480 && 3*a.shape[0]===4*a.shape[1]);
+                  assert.deepEqual(a.shape,b.shape);
+                  assert.deepEqual(a.atoms,b.atoms);
+                  assert.ok(a.atoms.every(n=>n>100));
+                  if(key==='grid') {
+                    assert.equal(a.atoms.length,4);
+                    assert.equal(a.atoms[0],a.atoms[3]);
+                    assert.equal(a.atoms[1],a.atoms[2]);
+                    assert.ok(a.atoms[0]<a.atoms[1]);
+                    assert.ok(a.colors[0]>50 && a.colors[2]>50);
+                  }
+                  assert.ok(a.colors[0]+a.colors[2]>100 && b.colors[1]>a.colors[1]+50);
+                  assert.ok(a.png!==b.png);
+                  if(reference) {
+                    assert.deepEqual(a.atoms,reference[0].atoms);
+                    assert.ok(a.png===reference[0].png && b.png===reference[1].png);
+                    assert.ok(updated.png===reference[2].png);
+                    console.log('PIXEL_MATCH', key, 'initial and recolored full export plus live outcome');
+                  } else reference=[a,b,updated];
+                  await page.close();
+                }
+              }
+            }finally{await browser.close();}
+          })().catch(e=>{console.error(e);process.exitCode=1});
+          JS
+  copies:
+    if: github.repository == 'star-explosion/3Dmol.js'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, python: '3.12'}
+          - {os: ubuntu-24.04, python: '3.14'}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 80521bd9ff5a434048019a2d6f3102828670205e
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /py3Dmol/py3Dmol/
+            /tests/examples/
+            /tests/test_structs/1YCR.pdb
+            /tests/test_structs/1gzx.pdb
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Test both revisions with the same regression tests
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 80521bd9ff5a434048019a2d6f3102828670205e
+          test "$(git rev-parse HEAD^)" = 6f31091f35974f87d7e4416bea5c1a53deb3c78b
+          git diff --stat HEAD^ HEAD
+          git diff --check HEAD^ HEAD
+          git diff --exit-code HEAD^ HEAD -- tests/test_structs
+          python -V
+          lscpu | grep -E 'Architecture|Model name'
+          mkdir -p original/py3Dmol/py3Dmol original/tests
+          git show HEAD^:py3Dmol/py3Dmol/__init__.py > original/py3Dmol/py3Dmol/__init__.py
+          cp -r tests/examples original/tests/
+          (cd original && python -B -m unittest discover -v -s tests/examples -p 'test_python_*.py')
+          python -B -m unittest discover -v -s tests/examples -p 'test_python_*.py'
+      - name: Check independent views and time copying, styling and HTML export
+        run: |
+          set -euo pipefail
+          python -Bu - <<'PY'
+          import gc, io, importlib.util, json, pickle, platform, statistics, sys, time, tracemalloc
+          from copy import copy, deepcopy
+          from pathlib import Path
+          from types import SimpleNamespace
+          from unittest.mock import patch
+          def load(name, root):
+              spec=importlib.util.spec_from_file_location(name,root+'py3Dmol/py3Dmol/__init__.py')
+              m=importlib.util.module_from_spec(spec)
+              sys.modules[name]=m
+              with patch('importlib.metadata.version',return_value='3.0.0'),patch.dict(sys.modules,{'IPython':None}):
+                  spec.loader.exec_module(m)
+              m.time=SimpleNamespace(time=lambda:1760000000.25)
+              m._has_IPython=True
+              m.sent=[]
+              def send(payload,metadata):
+                  assert payload['text/html']==payload['application/3dmoljs_load.v0'] and metadata=={}
+                  m.sent.append(payload['text/html'])
+              m.IPython=SimpleNamespace(display=SimpleNamespace(publish_display_data=send))
+              return m
+          old=load('prior','original/')
+          new=load('proposed','')
+          print('ENV',platform.python_version(),platform.machine(),old.__file__,new.__file__)
+          def make(m,init):
+              if init=='data':
+                  v=m.view(data=pdb,format='pdb')
+              else:
+                  v=m.view()
+                  v.addModel(pdb,'pdb')
+              for chain,resi,b in records:
+                  v.setStyle({'chain':chain,'resi':resi},{'cartoon':{'color':'red' if b>30 else 'blue'}})
+              v.zoomTo()
+              if init=='exported':v.write_html()
+              return v
+          def run(v,clone,n,stage):
+              children=[clone(v) for _ in range(n)]
+              if stage!='copy':
+                  for i,c in enumerate(children):
+                      c.setStyle({'chain':'A'},{'cartoon':{'color':f'#{i*756817:06x}'}})
+                  if stage=='export':
+                      return [c.write_html() for c in children]
+              return children
+          def checked(m,init,clone,n,stage):
+              source=make(m,init)
+              saved=source.startjs,source.updatejs
+              out=run(source,clone,n,stage)
+              if stage!='export':
+                  assert all(c is not source for c in out)
+                  assert len(set(map(id,out)))==n
+                  scripts=[(c.startjs,c.updatejs)for c in out]
+                  if stage=='copy':assert all(p==saved for p in scripts)
+                  out=[c.write_html() for c in out]
+              else:scripts=[]
+              assert saved==(source.startjs,source.updatejs)
+              assert len(set(out))==(1 if stage=='copy' else n)
+              return scripts,out
+          def measure(m,init,clone,n,stage,mem):
+              source=make(m,init)
+              gc.collect()
+              if mem:tracemalloc.start()
+              t=time.perf_counter_ns()
+              out=run(source,clone,n,stage)
+              dt=(time.perf_counter_ns()-t)/1e6
+              if mem:
+                  used,peak=tracemalloc.get_traced_memory()
+                  tracemalloc.stop()
+                  return used/1024,peak/1024
+              assert len(out)==n
+              return dt
+          print('ENV',platform.python_version(),platform.machine())
+          for stem,total in [('1YCR',98),('1gzx',574)]:
+              pdb=Path('tests/test_structs/'+stem+'.pdb').read_text()
+              records=[(s[21],int(s[22:26]),float(s[60:66])) for s in pdb.splitlines() if s.startswith('ATOM  ') and s[12:16].strip()=='CA' and s[16] in ' A']
+              assert len(records)==total and len(set(r[:2]for r in records))==total
+              print('PDB',stem,len(pdb),total)
+              for init in ('add','exported','data'):
+                  for clone in (copy,deepcopy):
+                      for stage in ('copy','style','export'):
+                          for n in (1,20):
+                              args=init,clone,n,stage
+                              assert checked(old,*args)==checked(new,*args)
+                              if init!='add' and (clone is deepcopy or n!=20 or stage=='style'):continue
+                              if stem=='1YCR' and (n==1 or init!='add'):continue
+                              mods=(old,new)
+                              pairs=[[],[]]
+                              for i in range(-2,12):
+                                  for j in ((1,0) if i%2 else (0,1)):
+                                      dt=measure(mods[j],*args,False)
+                                      if i>=0:pairs[j].append(dt)
+                              mem=[list(map(lambda z:round(statistics.median(z),2),zip(*(measure(m,*args,True)for k in range(3)))))for m in mods]
+                              print('MEASURE',stem,init,clone.__name__,n,stage,'ms',*(round(statistics.median(a),5)for a in pairs),'wins',sum(a>b for a,b in zip(*pairs)),'live_peak_KiB',mem)
+              print('CHECK',stem,'36 pairs matched scripts and HTML and retained independent copies')
+
+          def lifetime(m,n):
+              gc.collect()
+              tracemalloc.start()
+              v=make(m,'add')
+              children=[copy(v)for _ in range(n)]
+              live,peak=tracemalloc.get_traced_memory()
+              tracemalloc.stop()
+              return round(live/1024,1),round(peak/1024,1)
+          if stem=='1gzx':
+              for n in (0,1,20):
+                  print('LIFETIME',n,'from before building source, live/peak KiB',lifetime(old,n),lifetime(new,n))
+              for m in (old,new):
+                  v=make(m,'add')
+                  a=copy(v)
+                  b=deepcopy(v)
+                  snap=pickle.dumps(v)
+                  first=v.startjs
+                  first_update=v.updatejs
+                  v.getModel(0).hide()
+                  assert v.startjs!=first and v.updatejs!=first_update
+                  for c in (a,b,pickle.loads(snap)):
+                      assert c.startjs==first and c.updatejs==first_update
+                      c.zoom(2)
+                      assert '.zoom(2)' in c.startjs and '.zoom(2)' not in v.startjs
+                  v.write_html()
+                  d=copy(v)
+                  v.show()
+                  v.addLabel('after-copy')
+                  assert 'after-copy' not in d.startjs and not d.updatejs
+                  assert 'after-copy' in v.updatejs
+              print('CHECK parent appends after shallow/deep copy, pickle and display')
+          PY
+          git diff --exit-code HEAD -- py3Dmol tests
+  subclass:
+    if: github.repository == 'star-explosion/3Dmol.js'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.12', '3.14']
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 80521bd9ff5a434048019a2d6f3102828670205e
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout: py3Dmol/py3Dmol
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: a6fd1d005ee50f9f661a2e9bc525a21a85f092f0
+          persist-credentials: false
+          path: previous
+          sparse-checkout: py3Dmol/py3Dmol
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Compare inherited slots and serialized scripts between releases
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 80521bd9ff5a434048019a2d6f3102828670205e
+          test "$(git rev-parse HEAD^)" = 6f31091f35974f87d7e4416bea5c1a53deb3c78b
+          test "$(git -C previous rev-parse HEAD)" = a6fd1d005ee50f9f661a2e9bc525a21a85f092f0
+          git log -2 --format=%H
+          git -C previous log -1 --format=%H
+          git show HEAD^:py3Dmol/py3Dmol/__init__.py > original_view.py
+          cp py3Dmol/py3Dmol/__init__.py revised_view.py
+          cp previous/py3Dmol/py3Dmol/__init__.py previous_view.py
+          cat > slots.py <<'PY'
+          import copy, importlib.util, pickle, sys, platform
+          from types import SimpleNamespace
+          from pathlib import Path
+          from unittest.mock import patch
+          version, mode = sys.argv[1:]
+          spec=importlib.util.spec_from_file_location('py3Dmol',version+'_view.py')
+          pm=importlib.util.module_from_spec(spec)
+          sys.modules['py3Dmol']=pm
+          with patch("importlib.metadata.version", return_value="test"), patch.dict(sys.modules, {"IPython":None}):
+              spec.loader.exec_module(pm)
+          pm.time=SimpleNamespace(time=lambda: 1700100000.25)
+          class Tagged(pm.view):
+              __slots__=('_tag',)
+          class Layer(Tagged):
+              __slots__=('_layer','_optional')
+          def make():
+              v=Layer().zoomTo()
+              v._tag=['active']
+              v._layer=11
+              v.note={'alpha':True}
+              v.getModel(0).hide()
+              return v
+          def scripts(v):
+              assert isinstance(v.startjs,str) and isinstance(v.updatejs,str)
+              return v.startjs,v.updatejs
+          def validate(v):
+              assert type(v) is Layer and v._tag==['active'] and v._layer==11 and not hasattr(v,'_optional')
+              assert v.note=={'alpha':True} and scripts(v)==scripts(make())
+              v.getModel(0).show()
+              assert v.updatejs.index('.hide(')<v.updatejs.index('.show(')
+              html=v.write_html()
+              assert v.updatejs=='' and '.show('in v.startjs and '.hide('in html
+              return html
+          print('TEST',version,mode,platform.python_version())
+          protocols=range(2,pickle.HIGHEST_PROTOCOL+1)
+          if version=='previous':
+              for clone in (copy.copy,copy.deepcopy,lambda x:pickle.loads(pickle.dumps(x))):
+                  v=make()
+                  c=clone(v)
+                  assert not hasattr(c,'_tag') and not hasattr(c,'_layer') and scripts(c)==scripts(v)
+              print('REPRO previous loses two slots on shallow copy, deepcopy and pickle')
+              try:
+                  pickle.loads(Path('original-2.bin').read_bytes())
+              except AttributeError as err:
+                  assert 'items' in str(err) and 'tuple' in str(err)
+                  print('REPRO previous loading original protocol 2:',err)
+              else:
+                  raise AssertionError('previous read was expected to fail')
+          elif mode=='save':
+              v=make()
+              expected=scripts(v)
+              for clone in (copy.copy,copy.deepcopy):
+                  c=clone(v)
+                  assert (c._tag is v._tag)==(clone is copy.copy)
+                  assert (c.note is v.note)==(clone is copy.copy)
+                  validate(c)
+                  assert scripts(v)==expected
+              for protocol in protocols:
+                  Path(f'{version}-{protocol}.bin').write_bytes(pickle.dumps(v,protocol=protocol))
+                  assert scripts(v)==expected
+              Path(version+'.html').write_text(validate(v))
+              print('PASS',version,'shallow/deep isolation and writes',list(protocols))
+          else:
+              for writer in ('original','revised'):
+                  for protocol in protocols:
+                      v=pickle.loads(Path(f'{writer}-{protocol}.bin').read_bytes())
+                      assert validate(v)==Path('original.html').read_text()
+                  print('PASS',writer,'->',version,'read, extend, identical HTML for protocols',list(protocols))
+          PY
+          python -B slots.py original save
+          python -B slots.py previous reproduce
+          python -B slots.py revised save
+          cmp original.html revised.html
+          python -B slots.py original load
+          python -B slots.py revised load
+
+  notebook:
+    if: github.repository == 'star-explosion/3Dmol.js'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 80521bd9ff5a434048019a2d6f3102828670205e
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /py3Dmol/
+            /tests/test_structs/1gzx.pdb
+            /tests/test_structs/1YCR.pdb
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Install each Python package separately
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 80521bd9ff5a434048019a2d6f3102828670205e
+          test "$(git rev-parse HEAD^)" = 6f31091f35974f87d7e4416bea5c1a53deb3c78b
+          git diff --check HEAD^ HEAD
+          mkdir oldsrc
+          git archive HEAD^ py3Dmol | tar -x -C oldsrc
+          python -m pip install -q ipython==9.19.1 ipykernel jupyter-client
+          python -m pip install -q --no-deps --target prior ./oldsrc/py3Dmol
+          python -m pip install -q --no-deps --target proposed ./py3Dmol
+          cmp prior/py3Dmol/__init__.py oldsrc/py3Dmol/py3Dmol/__init__.py
+          cmp proposed/py3Dmol/__init__.py py3Dmol/py3Dmol/__init__.py
+      - name: Compare full IOPub payloads and client timings
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          from jupyter_client.manager import start_new_kernel
+          from pathlib import Path
+          from statistics import median
+          import json, re, platform, os, sys, time
+          from importlib.metadata import version
+          
+          print("ENV",platform.python_version(),platform.machine(),
+                [(x,version(x))for x in ("ipykernel","jupyter-client","ipython","pyzmq")])
+          print("CPU",next((s for s in Path("/proc/cpuinfo").read_text().splitlines() if 'model name' in s),'unknown'))
+          print("METHOD two live kernels per block; two blocks reversing startup; two warmups and eight alternating pairs per block. Wall time from submit to both IOPub idle and execute_reply, no browser or kernel startup.")
+          setup = """
+          import os, sys, py3Dmol as pm
+          from pathlib import Path
+          assert Path(pm.__file__).samefile(Path(os.environ['TEST_PACKAGE'])/'py3Dmol/__init__.py')
+          assert pm._has_IPython
+          small=Path('tests/test_structs/1YCR.pdb').read_text()
+          pdb=Path('tests/test_structs/1gzx.pdb').read_text()
+          records=[(s[21],int(s[22:26]),float(s[60:66])) for s in pdb.splitlines() if s.startswith('ATOM  ') and s[12:16].strip()=='CA' and s[16] in ' A']
+          assert len(set(r[:2] for r in records))==len(records)==574
+          def run(which):
+              if which=='query':
+                  v=pm.view(query='pdb:1ubq')
+                  v.setStyle({'cartoon':{'color':'spectrum'}})
+                  v.show()
+              elif which.startswith('grid'):
+                  n=int(which[-1])
+                  v=pm.view(viewergrid=(n,n),data=[[small if (r+c)%2 else pdb for c in range(n)]for r in range(n)],format='pdb')
+                  v.show()
+              else:
+                  v=pm.view(data=pdb,format='pdb')
+                  if which=='updates':v.show()
+                  for i,(chain,r,b) in enumerate(records[:1] if which=='one'else records):
+                      v.setStyle({'chain':chain,'resi':r},{'cartoon':{'color':'red' if b>30 else 'blue'}})
+                      if which=='updates'and i%32==31:v.update()
+                  if which=='updates':v.update()
+                  else:v.show()
+              assert v.updatejs==''
+          print('KERNEL',sys.version.split()[0],pm.__version__,pm.__file__)
+          """
+          def execute(client,source):
+              messages=[]
+              start=time.perf_counter_ns()
+              mid=client.execute(source,store_history=False,allow_stdin=False)
+              while True:
+                  event=client.get_iopub_msg(timeout=40)
+                  if event['parent_header'].get('msg_id')!=mid:continue
+                  kind=event['msg_type']
+                  content=event['content']
+                  if kind=='status'and content['execution_state']=='idle':break
+                  if kind in ('status','execute_input'):continue
+                  messages.append((kind,content))
+              while True:
+                  reply=client.get_shell_msg(timeout=40)
+                  if reply['parent_header'].get('msg_id')==mid:break
+              ms=(time.perf_counter_ns()-start)/1e6
+              assert reply['content']['status']=='ok',str(reply['content'])[:850]
+              return ms,messages
+          def normalize(case,messages):
+              payloads=[]
+              for kind,content in messages:
+                  assert kind=='display_data',(kind,str(content)[:190])
+                  assert not content['metadata']
+                  data=content['data']
+                  assert set(data)=={'text/html','application/3dmoljs_load.v0'}
+                  src=data['text/html']
+                  assert src==data['application/3dmoljs_load.v0']
+                  if not payloads:
+                      identifier=re.search(r'3dmolviewer_(\d+)',src).group(1)
+                  assert identifier in src and 'UNIQUEID'not in src
+                  payloads.append(src.replace(identifier,'@view-id@').encode('utf-8'))
+              assert len(payloads)==(19 if case=='updates'else 1),(case,len(payloads))
+              if case=='updates':
+                  assert [p.count(b'.setStyle(')for p in payloads]==[0]+[32]*17+[30]
+                  assert payloads[0].count(b'.addModel(')==1 and all(b'.addModel(' not in p for p in payloads[1:])
+              elif case.startswith('grid'):
+                  assert payloads[0].count(b'.addModel(')==int(case[-1])**2
+              else:
+                  assert payloads[0].count(b'.setStyle(')==(574 if case=='styles' else 1)
+              return payloads
+          
+          cases=('query','one','styles','updates','grid2','grid4')
+          samples={case:[[],[]]for case in cases}
+          ref={}
+          nmsg=nruns=0
+          for block in (0,1):
+              handles={}
+              for i in (block,1-block):
+                  tag=('prior','proposed')[i]
+                  pkg=str(Path(tag).resolve())
+                  env={**os.environ,'TEST_PACKAGE':pkg,'PYTHONPATH':pkg,'OPENBLAS_NUM_THREADS':'1','OMP_NUM_THREADS':'1'}
+                  km,kc=start_new_kernel(kernel_name='python3',env=env,startup_timeout=60)
+                  handles[i]=(km,kc)
+                  _,messages=execute(kc,setup)
+                  assert any(t=='stream'and 'KERNEL' in body['text'] for t,body in messages)
+                  print('LOADED',block,tag,[(t,c['text'][:180])for t,c in messages if t=='stream'])
+              for case in (cases if block==0 else reversed(cases)):
+                  for k in range(-2,8):
+                      first=(k+block)%2
+                      for i in (first,1-first):
+                          elapsed,messages=execute(handles[i][1],f"run('{case}')")
+                          decoded=normalize(case,messages)
+                          if case not in ref:ref[case]=decoded
+                          assert decoded==ref[case],(block,case,k,i)
+                          nmsg+=len(messages)
+                          nruns+=1
+                          if k>=0:samples[case][i].append(elapsed)
+                          del messages,decoded
+                  print('BLOCK',block,case,[round(median(row[-8:]),4)for row in samples[case]])
+              for km,kc in handles.values():
+                  kc.stop_channels()
+                  km.shutdown_kernel(now=True)
+          for case,(a,b) in samples.items():
+              assert len(a)==len(b)==16
+              gains=[100*(1-y/x)for x,y in zip(a,b)]
+              print('RAW',case,json.dumps([a,b]))
+              print('RESULT',case,len(ref[case]),sum(map(len,ref[case])),round(median(a),4),round(median(b),4),round(median(gains),3),sum(g>0 for g in gains))
+          assert nruns==240 and nmsg==960,(nruns,nmsg)
+          print('MATCH',nruns,'executions,',nmsg,'display messages, both MIME fields equal, outputs identical after replacing only time-derived viewer IDs')
+          PY
+
+  exports:
+    if: github.repository == 'star-explosion/3Dmol.js'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, python: '3.12'}
+          - {os: ubuntu-24.04-arm, python: '3.12'}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 80521bd9ff5a434048019a2d6f3102828670205e
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /py3Dmol/py3Dmol/
+            /tests/examples/
+            /tests/test_structs/1YCR.pdb
+            /tests/test_structs/1gzx.pdb
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Test both revisions with the same regression tests
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 80521bd9ff5a434048019a2d6f3102828670205e
+          test "$(git rev-parse HEAD^)" = 6f31091f35974f87d7e4416bea5c1a53deb3c78b
+          git diff --stat HEAD^ HEAD
+          git diff --check HEAD^ HEAD
+          git diff --exit-code HEAD^ HEAD -- tests/test_structs
+          python -V
+          lscpu | grep -E 'Architecture|Model name'
+          mkdir -p original/py3Dmol/py3Dmol original/tests
+          git show HEAD^:py3Dmol/py3Dmol/__init__.py > original/py3Dmol/py3Dmol/__init__.py
+          cp -r tests/examples original/tests/
+          (cd original && python -B -m unittest discover -v -s tests/examples -p 'test_python_*.py')
+          python -B -m unittest discover -v -s tests/examples -p 'test_python_*.py'
+      - name: Check 240 fresh processes against the corresponding baseline HTML
+        env:
+          PYTHONHASHSEED: '27'
+        run: |
+          set -euo pipefail
+          cat > worker.py <<'PY'
+          import gc, io, importlib.util, json, pickle, platform, statistics, sys, time, tracemalloc
+          from copy import copy, deepcopy
+          from pathlib import Path
+          from types import SimpleNamespace
+          from unittest.mock import patch
+          def load(name, root):
+              spec=importlib.util.spec_from_file_location(name,root+'py3Dmol/py3Dmol/__init__.py')
+              m=importlib.util.module_from_spec(spec)
+              sys.modules[name]=m
+              with patch('importlib.metadata.version',return_value='3.0.0'),patch.dict(sys.modules,{'IPython':None}):
+                  spec.loader.exec_module(m)
+              m.time=SimpleNamespace(time=lambda:1760000000.25)
+              m._has_IPython=True
+              m.sent=[]
+              def send(payload,metadata):
+                  assert payload['text/html']==payload['application/3dmoljs_load.v0'] and metadata=={}
+                  m.sent.append(payload['text/html'])
+              m.IPython=SimpleNamespace(display=SimpleNamespace(publish_display_data=send))
+              return m
+          def make(m,init):
+              if init=='data':
+                  v=m.view(data=pdb,format='pdb')
+              else:
+                  v=m.view()
+                  v.addModel(pdb,'pdb')
+              for chain,resi,b in records:
+                  v.setStyle({'chain':chain,'resi':resi},{'cartoon':{'color':'red' if b>30 else 'blue'}})
+              v.zoomTo()
+              if init=='exported':v.write_html()
+              return v
+
+          import os
+          which,stem,limit,n,init,save=sys.argv[1:]
+          limit,n=int(limit),int(n)
+          root='original/' if which=='base' else ''
+          m=load('py3Dmol',root)
+          assert Path(m.__file__).samefile(root+'py3Dmol/py3Dmol/__init__.py')
+          pdb=Path('tests/test_structs/'+stem+'.pdb').read_text()
+          rows=[(s[21],int(s[22:26]),float(s[60:66])) for s in pdb.splitlines() if s.startswith('ATOM  ') and s[12:16].strip()=='CA' and s[16] in ' A']
+          assert len(rows)=={'1gzx':574,'1YCR':98}[stem]
+          records=rows[:limit]
+          assert len(records)==limit
+          gc.collect()
+          t0=time.perf_counter_ns()
+          v=make(m,init)
+          t1=time.perf_counter_ns()
+          children=[copy(v)for _ in range(n)]
+          t2=time.perf_counter_ns()
+          for i,c in enumerate(children):
+              c.setStyle({'chain':'A'},{'cartoon':{'color':f'#{i*756817:06x}'}})
+          out=[c.write_html() for c in children]
+          t3=time.perf_counter_ns()
+          # Verification is outside all timed intervals. Buffer the full outputs
+          # through the end of measurement but never preload a reference into the worker.
+          assert len(set(out))==len(children)==n
+          assert len(set(map(id,children)))==n
+          assert v.startjs.count('.setStyle(')==limit and v.updatejs.count('.setStyle(')==limit
+          assert all(s.count('.setStyle(')==limit+1 for s in out)
+          total=0
+          for i,s in enumerate(out):
+              file=Path('expected-'+str(i)+'.html')
+              data=s.encode()
+              if save=='save':
+                  file.write_bytes(data)
+              else:
+                  assert file.read_bytes()==data
+              total+=len(data)
+          print(json.dumps([(t1-t0)/1e6,(t2-t1)/1e6,(t3-t2)/1e6,(t3-t0)/1e6,total]))
+
+          PY
+          python -Bu - <<'PY'
+
+          import sys,statistics as st,itertools,subprocess,os,json
+          print('ORDER base then trial, medians in ms; each process starts fresh. IDs use a fixed clock. Timed intervals exclude PDB loading, imports, parsing the residue list and checking the HTML.')
+          print('SEGMENTS create+styles, clone, recolor+export, total')
+          sets=[('1YCR',1,'add'),('1YCR',98,'add'),('1gzx',1,'add'),('1gzx',574,'add'),('1gzx',574,'data')]
+          for stem,limit,init in sets:
+              data={(n,m):[] for n in (1,20) for m in ('base','trial')}
+              cases=list(data)
+              # Balance period and first-order carryover across both versions and both counts.
+              orders=((0,1,3,2),(1,2,0,3),(2,3,1,0),(3,0,2,1))
+              def run(n,mod,save='read'):
+                  r=subprocess.check_output([sys.executable,'-B','worker.py',mod,stem,str(limit),str(n),init,save],text=True)
+                  return json.loads(r)
+              master=run(20,'base','save')
+              for i in range(12):
+                  for k in orders[i%4]:
+                      n,mod=cases[k]
+                      a=run(n,mod)
+                      assert a[4]*20==master[4]*n
+                      data[n,mod].append(a[:4])
+              for n in (1,20):
+                  x,y=data[n,'base'],data[n,'trial']
+                  assert len(x)==len(y)==12
+                  print('RAW',stem,limit,init,n,x,y)
+                  print('MATCH',stem,limit,init,n,'24 fresh processes HTML bytes each',master[4]*n//20)
+                  print('MEDIANS',stem,limit,init,n,*[[round(st.median(z),5)for z in zip(*seq)]for seq in (x,y)])
+                  saving=[100*(1-b[-1]/a[-1])for a,b in zip(x,y)]
+                  print('TOTAL',stem,limit,init,n,'paired_pct',round(st.median(saving),3),'wins',sum(v>0 for v in saving))
+
+          PY
+          git diff --exit-code HEAD -- py3Dmol tests
+
+  panels:
+    if: github.repository == 'star-explosion/3Dmol.js'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 80521bd9ff5a434048019a2d6f3102828670205e
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /py3Dmol/
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: c40cdad31c7eb4a10125e9317abb3ab3ffd1d53a
+          persist-credentials: false
+          path: old_view
+          sparse-checkout: py3Dmol/py3Dmol
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Install each Python package separately
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git -C old_view rev-parse HEAD)" = c40cdad31c7eb4a10125e9317abb3ab3ffd1d53a
+          test "$(git rev-parse HEAD)" = 80521bd9ff5a434048019a2d6f3102828670205e
+          test "$(git rev-parse HEAD^)" = 6f31091f35974f87d7e4416bea5c1a53deb3c78b
+          git diff --check HEAD^ HEAD
+          mkdir oldsrc
+          git archive HEAD^ py3Dmol | tar -x -C oldsrc
+          python -VV
+          grep -m1 -E '^model name|^CPU part' /proc/cpuinfo || true
+          python -m pip install -q ipython==9.19.1 rdkit==2026.9.3 numpy==2.6.0
+          python -m pip install -q --no-deps --target prior ./oldsrc/py3Dmol
+          python -m pip install -q --no-deps --target proposed ./py3Dmol
+          cmp prior/py3Dmol/__init__.py oldsrc/py3Dmol/py3Dmol/__init__.py
+          cmp proposed/py3Dmol/__init__.py py3Dmol/py3Dmol/__init__.py
+      - name: Read tracked RDKit sample data and compare IPython output
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 "https://raw.githubusercontent.com/rdkit/rdkit/2e30bdab1c202f3639c4feae90523c4779dcc915/Docs/Book/data/cdk2.sdf" -o cdk2.sdf
+          test "$(stat -c %s cdk2.sdf)" = 160134
+          curl --fail --silent --show-error --location --retry 3 "https://raw.githubusercontent.com/rdkit/rdkit/2e30bdab1c202f3639c4feae90523c4779dcc915/Docs/Book/data/bzr.sdf" -o bzr.sdf
+          test "$(stat -c %s bzr.sdf)" = 326470
+          python -u - <<'PY'
+          import gc
+          import importlib.util
+          import itertools
+          import json
+          import platform
+          import random
+          import statistics as st
+          import sys
+          import time
+          from pathlib import Path
+          from types import SimpleNamespace
+          sys.path.insert(0,str(Path('prior').resolve()))
+          import py3Dmol as pm
+          from IPython.core.interactiveshell import InteractiveShell
+          from IPython.utils.capture import capture_output
+          import IPython
+          import rdkit
+          from rdkit import Chem
+          from rdkit.Chem.Draw import IPythonConsole as display
+          shell = InteractiveShell.instance()
+          print("VERSIONS",platform.machine(),platform.python_version(),IPython.__version__,rdkit.__version__,pm.__version__)
+          assert display.py3Dmol is pm
+          assert Path(pm.__file__).samefile(Path("prior/py3Dmol/__init__.py"))
+          
+          def load(name, path):
+              spec=importlib.util.spec_from_file_location(name,path)
+              m=importlib.util.module_from_spec(spec)
+              sys.modules[name]=m
+              spec.loader.exec_module(m)
+              return m
+          prior=Path("prior/py3Dmol/__init__.py")
+          candidate=Path("proposed/py3Dmol/__init__.py")
+          draft=Path("old_view/py3Dmol/py3Dmol/__init__.py")
+          mods=[pm,load('repeat_baseline',prior),load('draft',draft),load('candidate',candidate)]
+          names=['base','control','draft','candidate']
+          for mod in mods:
+              mod.time=SimpleNamespace(time=lambda:1760000000.25)
+              assert mod._has_IPython
+          cdk=list(Chem.SDMolSupplier('cdk2.sdf'))
+          bzr=list(Chem.SDMolSupplier('bzr.sdf'))
+          assert len(cdk)==47 and len(bzr)==163 and all(m is not None and m.GetConformer().Is3D()for m in cdk+bzr)
+          # A fixed display id makes every byte comparable. Verify that RDKit uses
+          # the module under test, even when using a different py3Dmol import.
+          def draw(mod, group):
+              display.py3Dmol=mod
+              with capture_output() as cap:
+                  start=time.perf_counter_ns()
+                  display.drawMols3D(group)
+                  took=time.perf_counter_ns()-start
+              assert len(cap.outputs)==1
+              data=cap.outputs[0].data
+              s=data['text/html']
+              assert s==data['application/3dmoljs_load.v0']
+              assert s.count('.addModel(')==len(group) and s.count('.setStyle(')>=len(group)
+              return took,s
+          for i,m in enumerate(mods):
+              stamp=1760000000.5+i
+              m.time=SimpleNamespace(time=lambda:stamp)
+              assert str(stamp).replace('.','') in draw(m,cdk[:1])[1]
+              m.time=SimpleNamespace(time=lambda:1760000000.25)
+          for case in [dict(),dict(query='pdb:1ycr'),dict(query='pdb:1dc9',viewergrid=(2,2)),dict(viewergrid=(1,2),data=[['left','right']],format='xyz'),dict(learning=True),dict(edit=True),dict(trajectory=True),dict(data='abc',style={'stick':{}})]:
+              states=[]
+              for m in mods:
+                  v=m.view(**case)
+                  v.zoomTo()
+                  states.append((v.startjs,v.updatejs,v.endjs,v.write_html(),v.updatejs))
+              assert len(set(states))==1
+          print('EQUAL 8 constructors, pending updates and exports')
+          import pickle, copy
+          for m in mods:
+              for opts in [dict(learning={'mode':'hidden','session':'<q>'},js='https://test.example/3Dmol-min.js'),dict(trajectory=True,viewergrid=(1,1)),dict(mouseControls={'primary':'zoom'}),dict(learning={}),dict(edit=True,trajectory=True),dict(learning=True,ui_js='https://example.com/lib.js')]:
+                  v=pm.view(**opts)
+                  w=m.view(**opts)
+                  assert (v.startjs,v.updatejs,v.endjs,v.write_html())==(w.startjs,w.updatejs,w.endjs,w.write_html())
+              for opt in [dict(learning=1),dict(learning={'mode':'invalid'}),dict(learning={'mode':'hidden'}),dict(learning=True,viewergrid=(2,3)),dict(learning={'mode':'button','x':object()}),dict(mouseControls={'primary':float('nan')})]:
+                  def check_invalid(mod):
+                      try:mod.view(**opt)
+                      except (ValueError,TypeError) as ex:return (type(ex),str(ex))
+                      raise AssertionError('unexpected acceptance')
+                  assert check_invalid(pm)==check_invalid(m)
+              v=m.view().zoomTo()
+              ref=v.write_html()
+              for clone in [copy.copy,copy.deepcopy,lambda a:pickle.loads(pickle.dumps(a))]:
+                  c=clone(v);c.getModel().hide()
+                  assert '.hide(' in c.updatejs and '.hide(' not in v.startjs
+                  assert ref==v.write_html()
+          print('PASS controls, errors, copy and round trip')
+          orders=list(itertools.permutations(range(4)))
+          random.Random(1261).shuffle(orders)
+          def report(case, values):
+              assert all(len(a)==len(orders)for a in values)
+              print('RAW',case,json.dumps(values))
+              print('US',case,*[round(st.median(a)/1e3,4) for a in values])
+              for i,j in ((0,1),(0,2),(0,3),(2,3)):
+                  delta=[(x-y)/1000 for x,y in zip(values[i],values[j])]
+                  pct=[100*(1-y/x) for x,y in zip(values[i],values[j])]
+                  print("RESULT",case,names[i],names[j],"saved_us",round(st.median(delta),4),"saved_pct",round(st.median(pct),3),"wins",sum(d>0 for d in delta),"of",len(delta))
+          for key,kw in [('empty',{}),('query',dict(query="pdb:1YCR")),('grid',dict(query="pdb:1YCR",viewergrid=(2,2)))]:
+              for m in mods:
+                  for _ in range(100):m.view(**kw)
+              times=[[] for m in mods]
+              for order in orders:
+                  for i in order:
+                      v=mods[i].view
+                      start=time.perf_counter_ns()
+                      for _ in range(500):v(**kw)
+                      times[i].append((time.perf_counter_ns()-start)/500)
+              report(key,times)
+          for key,groups in [('cdk2_first',[cdk[:1]]*47),('cdk2_single',[[m] for m in cdk]),('cdk2_eight',[cdk[:8]]*8),('cdk2_all',[cdk]*3),('bzr_all',[bzr]*2)]:
+              refs=[draw(pm,group)[1]for group in groups]
+              times=[[]for m in mods]
+              calls=0
+              for r,order in enumerate([range(4),reversed(range(4))]+orders):
+                  for i in order:
+                      values=[]
+                      for group,ref in zip(groups,refs):
+                          elapsed,html=draw(mods[i],group)
+                          assert html==ref
+                          calls+=1
+                          values.append(elapsed)
+                      if r>=2:times[i].append(sum(values)/len(values))
+              print('EQUAL',key,calls,'each in both MIME types')
+              report(key,times)
+          print("DONE")
+          PY
+          git diff --exit-code HEAD -- py3Dmol/py3Dmol/__init__.py
