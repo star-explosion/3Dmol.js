@@ -107,8 +107,9 @@ class view(object):
             ui_js = urlunsplit(parts._replace(path=path))
         # These values live inside an inline script, not just a JavaScript string.
         # Escape '<' so a session identifier or URL cannot close the script tag.
-        ui_config = json.dumps({'edit': bool(edit), 'trajectory': bool(trajectory),
-                                'learning': learning}).replace('<', '\\u003c')
+        if has_ui:
+            ui_config = json.dumps({'edit': bool(edit), 'trajectory': bool(trajectory),
+                                    'learning': learning}).replace('<', '\\u003c')
         viewer_config = {'backgroundColor': 'white'}
         if mouseControls is not None:
             viewer_config['mouseControls'] = mouseControls
@@ -121,16 +122,16 @@ class view(object):
             width = '%dpx'%width
         if type(height) == int:
             height = '%dpx'%height
-        self.startjs = '''<div id="%s"  style="position: relative; width: %s; height: %s;">
+        startjs = '''<div id="%s"  style="position: relative; width: %s; height: %s;">
         <p id="%s" style="background-color:#ffcccc;color:black">3Dmol.js failed to load for some reason.  Please check your browser console for error messages.<br></p>
         </div>\n''' % (divid,width,height,warnid)
-        self.startjs += '<script>\n'
+        startjs += '<script>\n'
         self.endjs = '</script>'
 
         self.updatejs = '' # code added since last show
         #load 3dmol, but only once, can't use jquery :-(
         #https://medium.com/@vschroeder/javascript-how-to-execute-code-from-an-asynchronously-loaded-script-although-when-it-is-not-bebcbd6da5ea
-        self.startjs += """
+        startjs += """
 var loadScriptAsync = function(uri){
   return new Promise((resolve, reject) => {
     //this is to ignore the existence of requirejs amd
@@ -167,7 +168,7 @@ var viewer_UNIQUEID = null;
 
         dependency = '$3Dmolpromise'
         if has_ui:
-            self.startjs += """
+            startjs += """
 if(typeof $3DmolUIpromise === 'undefined') {
   $3DmolUIpromise = $3Dmolpromise.then(function() {
     if (typeof $3Dmol.StateManager === 'function') return;
@@ -181,8 +182,8 @@ if(typeof $3DmolUIpromise === 'undefined') {
 """ % json.dumps(ui_js).replace('<', '\\u003c')
             dependency = '$3DmolUIpromise'
 
-        self.startjs += 'var viewer_ready_UNIQUEID = %s.then(function() {\n' % dependency
-        self.startjs += """
+        startjs += 'var viewer_ready_UNIQUEID = %s.then(function() {\n' % dependency
+        startjs += """
 var warn = document.getElementById("%s");
 if(warn) {
     warn.parentNode.removeChild(warn);
@@ -207,20 +208,20 @@ viewer_ready_UNIQUEID.catch(function(error) {
         if viewergrid: #create split view
             if len(viewergrid) != 2:
                 raise ValueError("Incorrectly formated viewergrid arguments.  Must specify rows x columns",viewergrid)
-            self.startjs += "var viewergrid_UNIQUEID = null;\n";
-            self.startjs += 'viewergrid_UNIQUEID = $3Dmol.createViewerGrid(document.getElementById("%s"),{rows: %d, cols: %d, control_all: %s},%s);\n' % (divid, viewergrid[0],viewergrid[1],'true' if linked else 'false',viewer_config_js)
-            self.startjs += "viewer_UNIQUEID = viewergrid_UNIQUEID[0][0];\n"
+            startjs += "var viewergrid_UNIQUEID = null;\n";
+            startjs += 'viewergrid_UNIQUEID = $3Dmol.createViewerGrid(document.getElementById("%s"),{rows: %d, cols: %d, control_all: %s},%s);\n' % (divid, viewergrid[0],viewergrid[1],'true' if linked else 'false',viewer_config_js)
+            startjs += "viewer_UNIQUEID = viewergrid_UNIQUEID[0][0];\n"
             self.viewergrid = viewergrid
         else:
-            self.startjs += 'viewer_UNIQUEID = $3Dmol.createViewer(document.getElementById("%s"),%s);\n' % (divid,viewer_config_js)
+            startjs += 'viewer_UNIQUEID = $3Dmol.createViewer(document.getElementById("%s"),%s);\n' % (divid,viewer_config_js)
         if query:
             if viewergrid:
                 for r in range(viewergrid[0]):
                     for c in range(viewergrid[1]):
-                        self.startjs += 'return $3Dmol.download(%s, viewergrid_UNIQUEID[%d][%d], %s).then(function() {\n' % (json.dumps(query),r,c,json.dumps(options))
+                        startjs += 'return $3Dmol.download(%s, viewergrid_UNIQUEID[%d][%d], %s).then(function() {\n' % (json.dumps(query),r,c,json.dumps(options))
                         self.endjs = "});\n" + self.endjs
             else:
-                self.startjs += 'return $3Dmol.download(%s, viewer_UNIQUEID, %s).then(function() {\n' % (json.dumps(query),json.dumps(options))
+                startjs += 'return $3Dmol.download(%s, viewer_UNIQUEID, %s).then(function() {\n' % (json.dumps(query),json.dumps(options))
                 self.endjs = "});\n" + self.endjs
 
         finish = ''
@@ -231,6 +232,9 @@ viewer_ready_UNIQUEID.catch(function(error) {
         self.endjs = finish + 'return viewer_UNIQUEID;\n' + self.endjs
                 
         if viewergrid:
+            # Grid setup belongs to the initial script, not to pending updates.
+            self.startjs = startjs
+            start = self._script_parts('startjs')
             for r in range(viewergrid[0]):
                 for c in range(viewergrid[1]):
                     cmds = ''
@@ -249,14 +253,14 @@ viewer_ready_UNIQUEID.catch(function(error) {
                               f = format[r][c]
                         except:
                             f = format
-                        self.startjs += f"viewergrid_UNIQUEID[{r}][{c}].addModel({json.dumps(d)},{json.dumps(f) if f else 'undefined'},{json.dumps(options) if options else 'undefined'});\n"
+                        start.append(f"viewergrid_UNIQUEID[{r}][{c}].addModel({json.dumps(d)},{json.dumps(f) if f else 'undefined'},{json.dumps(options) if options else 'undefined'});\n")
                     if style:
                         try:
                             s = style[r][c]
                         except:
                             s = style
                         cmds += "viewergrid_UNIQUEID[%d][%d].setStyle(%s);\n"%(r,c,json.dumps(s))
-                    self.startjs += cmds+"viewergrid_UNIQUEID[%d][%d].zoomTo();"%(r,c) 
+                    start.append(cmds+"viewergrid_UNIQUEID[%d][%d].zoomTo();"%(r,c))
                     self.endjs = "viewergrid_UNIQUEID[%d][%d].render();\n"%(r,c)+self.endjs;
         else:
             cmds = ''
@@ -264,9 +268,45 @@ viewer_ready_UNIQUEID.catch(function(error) {
                 cmds = f"viewer_UNIQUEID.addModel({json.dumps(data)},{json.dumps(format) if format else 'undefined'},{json.dumps(options) if options else 'undefined'});\n"                
             if style:
                 cmds += "viewer_UNIQUEID.setStyle(%s);\n"%json.dumps(style)
-            self.startjs += cmds + "viewer_UNIQUEID.zoomTo();\n"
+            self.startjs = startjs + cmds + "viewer_UNIQUEID.zoomTo();\n"
             self.endjs = "viewer_UNIQUEID.render();\n" + self.endjs;
             
+
+    def _script_parts(self, name):
+        # Copies and unpickled views start with plain strings.
+        parts = self.__dict__[name]
+        return [parts] if isinstance(parts, str) else parts
+
+    @property
+    def startjs(self):
+        return ''.join(self._script_parts('startjs'))
+
+    @startjs.setter
+    def startjs(self, value):
+        self.__dict__['startjs'] = [value]
+
+    @property
+    def updatejs(self):
+        return ''.join(self._script_parts('updatejs'))
+
+    @updatejs.setter
+    def updatejs(self, value):
+        self.__dict__['updatejs'] = [value]
+
+    def _queue(self, cmd):
+        state = self.__dict__
+        for name in ('startjs', 'updatejs'):
+            parts = state[name]
+            if isinstance(parts, str):
+                state[name] = [parts, cmd]
+            else:
+                parts.append(cmd)
+
+    def __reduce_ex__(self, protocol):
+        # Share immutable scripts on shallow copy and keep the original pickle
+        # format. Let Python handle the rest of the state, including subclass slots.
+        self.__dict__.update(startjs=self.startjs, updatejs=self.updatejs)
+        return super().__reduce_ex__(protocol)
 
     @using_ipython
     def show(self):
@@ -286,7 +326,7 @@ viewer_ready_UNIQUEID.catch(function(error) {
     def _make_html(self):
         self.uniqueid = str(time.time()).replace('.','')
         self.updatejs = ''
-        html = (self.startjs+self.endjs).replace('UNIQUEID',self.uniqueid)
+        html = ''.join([*self._script_parts('startjs'), self.endjs]).replace('UNIQUEID',self.uniqueid)
         return html
 
     @using_ipython
@@ -387,8 +427,7 @@ viewer_ready_UNIQUEID.catch(function(error) {
           cmd = cmd.rstrip(',')
           cmd += ');\n';
 
-          self.viewer.startjs += cmd
-          self.viewer.updatejs += cmd
+          self.viewer._queue(cmd)
           return self.viewer
         return makejs #return from getattr
 
@@ -457,8 +496,7 @@ viewer_ready_UNIQUEID.catch(function(error) {
             else:
                 cmd = make_viewer_cmd('viewer_UNIQUEID',name,*args,**kwargs)
 
-            self.startjs += cmd
-            self.updatejs += cmd
+            self._queue(cmd)
             if print_result:
                 self.update()
                 return "Inspect the JavaScript console for your requested result."
