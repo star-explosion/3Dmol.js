@@ -1,0 +1,167 @@
+name: Measure single and multiple molecule output in RDKit and IPython
+on:
+  push:
+    branches: ['verify/rdkit-panel-init-c40cdad']
+permissions:
+  contents: read
+jobs:
+  rdkit:
+    if: github.repository == 'star-explosion/3Dmol.js'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: c40cdad31c7eb4a10125e9317abb3ab3ffd1d53a
+          fetch-depth: 2
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /py3Dmol/
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Install each Python package separately
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = c40cdad31c7eb4a10125e9317abb3ab3ffd1d53a
+          test "$(git rev-parse HEAD^)" = 6f31091f35974f87d7e4416bea5c1a53deb3c78b
+          git diff --check HEAD^ HEAD
+          mkdir oldsrc
+          git archive HEAD^ py3Dmol | tar -x -C oldsrc
+          python -VV
+          grep -m1 -E '^model name|^CPU part' /proc/cpuinfo || true
+          python -m pip install -q ipython==9.19.1 rdkit==2026.9.3 numpy==2.6.0
+          python -m pip install -q --no-deps --target prior ./oldsrc/py3Dmol
+          python -m pip install -q --no-deps --target proposed ./py3Dmol
+          cmp prior/py3Dmol/__init__.py oldsrc/py3Dmol/py3Dmol/__init__.py
+          cmp proposed/py3Dmol/__init__.py py3Dmol/py3Dmol/__init__.py
+      - name: Read tracked RDKit sample data and compare IPython output
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 "https://raw.githubusercontent.com/rdkit/rdkit/2e30bdab1c202f3639c4feae90523c4779dcc915/Docs/Book/data/cdk2.sdf" -o cdk2.sdf
+          test "$(stat -c %s cdk2.sdf)" = 160134
+          curl --fail --silent --show-error --location --retry 3 "https://raw.githubusercontent.com/rdkit/rdkit/2e30bdab1c202f3639c4feae90523c4779dcc915/Docs/Book/data/bzr.sdf" -o bzr.sdf
+          test "$(stat -c %s bzr.sdf)" = 326470
+          python -u - <<'PY'
+          import gc
+          import importlib.util
+          import itertools
+          import json
+          import platform
+          import random
+          import statistics as st
+          import sys
+          import time
+          from pathlib import Path
+          from types import SimpleNamespace
+          sys.path.insert(0,str(Path('prior').resolve()))
+          import py3Dmol as pm
+          from IPython.core.interactiveshell import InteractiveShell
+          from IPython.utils.capture import capture_output
+          import IPython
+          import rdkit
+          from rdkit import Chem
+          from rdkit.Chem.Draw import IPythonConsole as display
+          shell = InteractiveShell.instance()
+          print("VERSIONS",platform.machine(),platform.python_version(),IPython.__version__,rdkit.__version__,pm.__version__)
+          assert display.py3Dmol is pm
+          assert Path(pm.__file__).samefile(Path("prior/py3Dmol/__init__.py"))
+          
+          def load(name, path):
+              spec=importlib.util.spec_from_file_location(name,path)
+              m=importlib.util.module_from_spec(spec)
+              sys.modules[name]=m
+              spec.loader.exec_module(m)
+              return m
+          prior=Path("prior/py3Dmol/__init__.py")
+          candidate=Path("proposed/py3Dmol/__init__.py")
+          s=candidate.read_text()
+          ix=s.index("    def _script_parts")
+          head,tail=s[:ix],s[ix:]
+          assert head.count('self.startjs')==13
+          head=head.replace('self.startjs','startjs')
+          assert head.count("start = self._script_parts('startjs')")==1
+          head=head.replace("start = self._script_parts('startjs')","self.startjs = startjs\n            start = self._script_parts('startjs')")
+          assert head.count('startjs += cmds + ')==1
+          head=head.replace('startjs += cmds + ','self.startjs = startjs + cmds + ')
+          Path('local_init.py').write_text(head+tail)
+          mods=[pm,load('repeat_baseline',prior),load('candidate',candidate),load('local_init','local_init.py')]
+          names=['base','control','candidate','local_init']
+          for mod in mods:
+              mod.time=SimpleNamespace(time=lambda:1760000000.25)
+              assert mod._has_IPython
+          cdk=list(Chem.SDMolSupplier('cdk2.sdf'))
+          bzr=list(Chem.SDMolSupplier('bzr.sdf'))
+          assert len(cdk)==47 and len(bzr)==163 and all(m is not None and m.GetConformer().Is3D()for m in cdk+bzr)
+          # A fixed display id makes every byte comparable. Verify that RDKit uses
+          # the module under test, even when using a different py3Dmol import.
+          def draw(mod, group):
+              display.py3Dmol=mod
+              with capture_output() as cap:
+                  start=time.perf_counter_ns()
+                  display.drawMols3D(group)
+                  took=time.perf_counter_ns()-start
+              assert len(cap.outputs)==1
+              data=cap.outputs[0].data
+              s=data['text/html']
+              assert s==data['application/3dmoljs_load.v0']
+              assert s.count('.addModel(')==len(group) and s.count('.setStyle(')>=len(group)
+              return took,s
+          for i,m in enumerate(mods):
+              stamp=1760000000.5+i
+              m.time=SimpleNamespace(time=lambda:stamp)
+              assert str(stamp).replace('.','') in draw(m,cdk[:1])[1]
+              m.time=SimpleNamespace(time=lambda:1760000000.25)
+          for case in [dict(),dict(query='pdb:1ycr'),dict(query='pdb:1dc9',viewergrid=(2,2)),dict(viewergrid=(1,2),data=[['left','right']],format='xyz'),dict(learning=True),dict(edit=True),dict(trajectory=True),dict(data='abc',style={'stick':{}})]:
+              states=[]
+              for m in mods:
+                  v=m.view(**case)
+                  v.zoomTo()
+                  states.append((v.startjs,v.updatejs,v.endjs,v.write_html(),v.updatejs))
+              assert len(set(states))==1
+          print('EQUAL 8 constructors, pending updates and exports')
+          orders=list(itertools.permutations(range(4)))
+          random.Random(1261).shuffle(orders)
+          def report(case, values):
+              assert all(len(a)==len(orders)for a in values)
+              print('RAW',case,json.dumps(values))
+              print('US',case,*[round(st.median(a)/1e3,4) for a in values])
+              for i,j in ((0,1),(0,2),(0,3),(2,3)):
+                  delta=[(x-y)/1000 for x,y in zip(values[i],values[j])]
+                  pct=[100*(1-y/x) for x,y in zip(values[i],values[j])]
+                  print("RESULT",case,names[i],names[j],"saved_us",round(st.median(delta),4),"saved_pct",round(st.median(pct),3),"wins",sum(d>0 for d in delta),"of",len(delta))
+          for key,kw in [('empty',{}),('query',dict(query="pdb:1YCR")),('grid',dict(query="pdb:1YCR",viewergrid=(2,2)))]:
+              for m in mods:
+                  for _ in range(100):m.view(**kw)
+              times=[[] for m in mods]
+              for order in orders:
+                  for i in order:
+                      v=mods[i].view
+                      start=time.perf_counter_ns()
+                      for _ in range(500):v(**kw)
+                      times[i].append((time.perf_counter_ns()-start)/500)
+              report(key,times)
+          for key,groups in [('cdk2_first',[cdk[:1]]*47),('cdk2_single',[[m] for m in cdk]),('cdk2_eight',[cdk[:8]]*8),('cdk2_all',[cdk]*3),('bzr_all',[bzr]*2)]:
+              refs=[draw(pm,group)[1]for group in groups]
+              times=[[]for m in mods]
+              calls=0
+              for r,order in enumerate([range(4),reversed(range(4))]+orders):
+                  for i in order:
+                      values=[]
+                      for group,ref in zip(groups,refs):
+                          elapsed,html=draw(mods[i],group)
+                          assert html==ref
+                          calls+=1
+                          values.append(elapsed)
+                      if r>=2:times[i].append(sum(values)/len(values))
+              print('EQUAL',key,calls,'each in both MIME types')
+              report(key,times)
+          print("DONE")
+          PY
+          git diff --exit-code HEAD -- py3Dmol/py3Dmol/__init__.py
